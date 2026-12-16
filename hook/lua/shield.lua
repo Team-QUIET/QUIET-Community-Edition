@@ -94,6 +94,22 @@ local IEffectOffsetEmitter = _G.moho.IEffect.OffsetEmitter
 
 -- cache categories computations
 local CategoriesOverspill = categories.SHIELD * categories.DEFENSE
+local CAT_SHIELDPIERCING = categories.SHIELDPIERCING
+local ALLBPS = __blueprints
+
+-- Cache parsed DoNotCollideList strings once instead of allocating C++ categories per collision check.
+local ParsedCategoryCache = {}
+local function GetParsedCategory(str)
+    if not str or str == '' then
+        return false
+    end
+    local cat = ParsedCategoryCache[str]
+    if cat == nil then
+        cat = LOUDPARSE(str) or false
+        ParsedCategoryCache[str] = cat
+    end
+    return cat
+end
 
 -- default values for a shield specification table (to be passed to native code)
 local DEFAULT_OPTIONS = {
@@ -187,15 +203,17 @@ Shield = ClassShield(QCEShield) {
         -- lookup whether we're a static shield for absorbing deathnukes with modded shields that don't have the value set
         local absorptionType = spec.AbsorptionType
         -- lookup whether we're a static or a commander shield for overcharge's fixed damage
-        local ownerBp = self.Owner.bp
-        local ownerCategories = ownerBp.CategoriesHash
-        if ownerCategories.STRUCTURE then
-            self.StaticShield = true
-            if not absorptionType then
-                absorptionType = "StaticShield"
+        local ownerBp = (owner.BlueprintID and ALLBPS[owner.BlueprintID]) or GetBlueprint(owner)
+        local ownerCategories = ownerBp and ownerBp.CategoriesHash
+        if ownerCategories then
+            if ownerCategories.STRUCTURE then
+                self.StaticShield = true
+                if not absorptionType then
+                    absorptionType = "StaticShield"
+                end
+            elseif ownerCategories.COMMAND then
+                self.CommandShield = true
             end
-        elseif ownerCategories.COMMAND then
-            self.CommandShield = true
         end
 
         -- lookup our damage absorption type's table
@@ -209,8 +227,9 @@ Shield = ClassShield(QCEShield) {
         self.OverlappingShieldsCount = 0
         self.OverlappingShieldsTick = -1
 
-        -- manage overspill
-        self.DamagedTick = {}
+        -- manage per-tick overspill deduplication (cleared when tick advances so tables never leak)
+        self.LastDamageTick = -1
+        self.DamagedActive = false
         self.DamagedRegular = {}
         self.DamagedOverspill = {}
 
@@ -344,7 +363,6 @@ Shield = ClassShield(QCEShield) {
             -- cache frequently used values
             local brain = self.Brain
             local owner = self.Owner
-            local ownerEntityId = owner.EntityId
             local position = EntityGetPosition(owner)
             local selfSize = self.Size
             local radius = 0.5 * selfSize
@@ -386,7 +404,7 @@ Shield = ClassShield(QCEShield) {
                             and shieldOther:IsUp()
                             and shieldSize
                             and shieldSize > 0
-                            and ownerEntityId ~= other.EntityId
+                            and owner ~= other
                         then
                             -- compute radius of shield
                             radiusOther = 0.5 * shieldSize
@@ -437,17 +455,13 @@ Shield = ClassShield(QCEShield) {
 	
         -- Check DNC list
         if weaponBP.DoNotCollideList then
-			--LOG("*AI DEBUG Processing Shield DNC List "..repr(weaponBP.DoNotCollideList))
-			
-			local LOUDENTITY = LOUDENTITY
-			local LOUDPARSE = LOUDPARSE
-			
-			for _, v in weaponBP.DoNotCollideList do
-				if LOUDENTITY(LOUDPARSE(v), self) then
-					return false
-				end
-			end
-		end   
+            for _, v in weaponBP.DoNotCollideList do
+                local cat = GetParsedCategory(v)
+                if cat and LOUDENTITY(cat, self) then
+                    return false
+                end
+            end
+        end   
         
         return true
     end,
@@ -475,44 +489,56 @@ Shield = ClassShield(QCEShield) {
 
         -- damage correction for overcharge
         -- These preset damages deal `2 * dmg * absorbMult or armorMult`, currently absorption multiplier is 1x so we need to divide by 2
-        if dmgType == 'Overcharge' then
-            local wep = instigator:GetWeaponByLabel('OverCharge')
-            local overchargeBp = wep:GetBlueprint().Overcharge
-            if self.StaticShield then -- fixed damage for static shields
-                amount = overchargeBp.structureDamage * 0.5  -- multiply is faster than divide
-            elseif self.CommandShield then -- fixed damage for UEF bubble shield
-                amount = overchargeBp.commandDamage * 0.5
+        if dmgType == 'Overcharge' and (self.StaticShield or self.CommandShield) and instigator and instigator.GetWeaponByLabel then
+            local wep = instigator:GetWeaponByLabel('OverCharge') or instigator:GetWeaponByLabel('AutoOverCharge')
+            local overchargeBp = wep and wep:GetBlueprint().Overcharge
+            if overchargeBp then
+                if self.StaticShield then -- fixed damage for static shields
+                    amount = overchargeBp.structureDamage * 0.5
+                elseif self.CommandShield then -- fixed damage for UEF bubble shield
+                    amount = overchargeBp.commandDamage * 0.5
+                end
             end
         end
 
         -- damage correction for overspill, do not apply to personal shields
         if myShieldType ~= "Personal" then
-            local instigatorId = instigator and instigator.EntityId
-            if instigatorId then
-                local damagedTick = self.DamagedTick
-                local damagedRegular = self.DamagedRegular
-                local damagedOverspill = self.DamagedOverspill
+            local damagedRegular = self.DamagedRegular
+            local damagedOverspill = self.DamagedOverspill
 
-                -- reset our status quo for this instigator
-                if damagedTick[instigatorId] ~= tick then
-                    damagedTick[instigatorId] = tick
-                    damagedRegular[instigatorId] = false
-                    damagedOverspill[instigatorId] = 0
+            -- Clear previous tick's entries in place so attacker IDs never leak across the match.
+            if self.LastDamageTick ~= tick then
+                if self.DamagedActive then
+                    for k, _ in damagedRegular do
+                        damagedRegular[k] = nil
+                    end
+                    for k, _ in damagedOverspill do
+                        damagedOverspill[k] = nil
+                    end
+                    self.DamagedActive = false
                 end
+                self.LastDamageTick = tick
+            end
 
+            local instigatorId = instigator and (instigator.EntityID or instigator.EntityId or instigator)
+            if instigatorId then
+                self.DamagedActive = true
                 -- anything but shield spill damage is regular damage, remove any previous overspill damage from the same instigator during the same tick
                 if dmgType ~= "ShieldSpill" then
-                    damagedRegular[instigatorId] = tick
-                    amount = amount - damagedOverspill[instigatorId]
-                    damagedOverspill[instigatorId] = 0
+                    damagedRegular[instigatorId] = true
+                    local prevOverspill = damagedOverspill[instigatorId]
+                    if prevOverspill then
+                        amount = amount - prevOverspill
+                        damagedOverspill[instigatorId] = nil
+                    end
                 else
                     -- if we have already received regular damage from this instigator at this tick, skip the overspill damage
-                    if damagedRegular[instigatorId] == tick then
+                    if damagedRegular[instigatorId] then
                         return
                     end
 
                     -- keep track of overspill damage if we have not received any actual damage yet
-                    damagedOverspill[instigatorId] = damagedOverspill[instigatorId] + amount
+                    damagedOverspill[instigatorId] = (damagedOverspill[instigatorId] or 0) + amount
                 end
             end
         end
@@ -524,8 +550,8 @@ Shield = ClassShield(QCEShield) {
             -- take some damage
             EntityAdjustHealth(self, instigator, -absorbed)
 
-            -- check to spawn impact effect
-            if dmgType ~= "ShieldSpill" then
+            -- check to spawn impact effect (gated on SimSpeed and non-empty effects)
+            if dmgType ~= "ShieldSpill" and (self.ImpactEffects or self.ImpactMeshBp) and Sync.SimData.SimSpeed > -1 then
                 local liveImpacts = self.LiveImpactEntities
                 if liveImpacts <= 10 then
                     ForkTo(self.CreateImpactEffect, self, vector)
@@ -538,20 +564,23 @@ Shield = ClassShield(QCEShield) {
                 end
             end
 
-            -- kill existing regen thread if present
-            local regenThread = self.RegenThread
-            if regenThread then
-                KillThread(regenThread)
-                self.RegenThread = nil
-            end
-
             local currentHealth = EntityGetHealth(self)
             if currentHealth <= 0 then
+                local regenThread = self.RegenThread
+                if regenThread then
+                    KillThread(regenThread)
+                    self.RegenThread = nil
+                end
                 ChangeState(self, self.DamageRechargeState)
             else
                 if self.OffHealth < 0 then
+                    SetShieldRatio(owner, currentHealth / EntityGetMaxHealth(self))
                     if self.RegenRate > 0 then
-                        self.RegenThread = self:ForkThread(self.RegenStartThread)
+                        -- Push out regen resume tick without killing/re-forking or leaking into Owner.Trash on every hit.
+                        self.RegenResumeTick = tick + 10 + (self.RegenStartTime * 10)
+                        if not self.RegenThread then
+                            self.RegenThread = ForkThread(self.RegenStartThread, self)
+                        end
                     end
                 else
                     self:UpdateShieldRatio(0)
@@ -587,39 +616,29 @@ Shield = ClassShield(QCEShield) {
     end,
 
     RegenStartThread = function(self)
-		-- cache frequently used values
-		local owner = self.Owner
-		local regenRate = self.RegenRate
-		local dead = self.Dead
+        local owner = self.Owner
+        local regenRate = self.RegenRate
 
-		if ScenarioInfo.ShieldDialog then
-			LOG("*AI DEBUG Shield Starts Regen Thread on "..repr(owner.BlueprintID).." "..repr(__blueprints[owner.BlueprintID].Description).." - start delay is "..repr(self.RegenStartTime) )
-
-			if not owner.BlueprintID then
-				LOG("*AI DEBUG "..repr(self))
-			end
-		end
-
-		-- shield takes a delay before regen starts
-        WaitTicks( 10 + (self.RegenStartTime * 10) )
-
-        -- cache max health once
-        local maxHealth = EntityGetMaxHealth(self)
-
-        while not dead and EntityGetHealth(self) < maxHealth do
-			-- regen the shield
-			if not dead then
-				EntityAdjustHealth(self, owner, regenRate)
-
-				SetShieldRatio(owner, EntityGetHealth(self) / maxHealth)
-
-				-- wait one second
-				WaitTicks(11)
-
-				-- update dead status
-				dead = self.Dead
-			end
+        if ScenarioInfo.ShieldDialog then
+            LOG("*AI DEBUG Shield Starts Regen Thread on "..repr(owner.BlueprintID).." "..repr(ALLBPS[owner.BlueprintID].Description).." - start delay is "..repr(self.RegenStartTime) )
         end
+
+        while not self.Dead do
+            local wait = (self.RegenResumeTick or 0) - GetGameTick()
+            if wait >= 1 then
+                WaitTicks(math.floor(wait))
+            else
+                local maxHealth = EntityGetMaxHealth(self)
+                if EntityGetHealth(self) >= maxHealth then
+                    break
+                end
+                EntityAdjustHealth(self, owner, self.RegenRate)
+                SetShieldRatio(owner, EntityGetHealth(self) / maxHealth)
+                WaitTicks(11)
+            end
+        end
+
+        self.RegenThread = nil
     end,
 
     CreateImpactEffect = function(self, vector)
@@ -637,7 +656,7 @@ Shield = ClassShield(QCEShield) {
         local impactMeshBp = self.ImpactMeshBp
 
         -- early exit if no effects to show
-        if not impactEffects and impactMeshBp == '' then
+        if not impactEffects and not impactMeshBp then
             self.LiveImpactEntities = self.LiveImpactEntities - 1
             return
         end
@@ -658,7 +677,7 @@ Shield = ClassShield(QCEShield) {
         Warp(entity, vc)
 
         -- set the impact mesh and scale it accordingly
-        if impactMeshBp ~= '' then
+        if impactMeshBp then
             EntitySetMesh(entity, impactMeshBp)
             EntitySetDrawScale(entity, self.Size)
 
@@ -715,29 +734,27 @@ Shield = ClassShield(QCEShield) {
 
     -- Return true to process this collision, false to ignore it.
     OnCollisionCheck = function(self,other)
-	
-		-- credit Balthazar and PhilipJFry for diagnosing and repairing
-		if categories.SHIELDPIERCING then
-			if LOUDENTITY( categories.SHIELDPIERCING, other ) then
-				return false
-			end
+        if not IsEnemy( self.Army, GetArmy(other) ) then
+            return false
         end
-		
-		-- for rail guns from 4DC credit Resin_Smoker
-		if other.LastImpact then
-		
-			-- if hit same unit twice
-			if other.LastImpact == self.Owner.MyShield:GetEntityId() then
-				return false
-			end
-		end
-		
-		if other.DamageData.DamageType == 'Railgun' then
-			other.LastImpact = self.Owner.MyShield:GetEntityId()
-		end
-		
-		local GetArmy = GetArmy
-        return IsEnemy( self.Army, GetArmy(other) )
+
+        -- credit Balthazar and PhilipJFry for diagnosing and repairing
+        if CAT_SHIELDPIERCING and LOUDENTITY( CAT_SHIELDPIERCING, other ) then
+            return false
+        end
+
+        -- for rail guns from 4DC credit Resin_Smoker
+        local lastImpact = other.LastImpact
+        if lastImpact and lastImpact == self.EntityId then
+            return false
+        end
+
+        local dd = other.DamageData
+        if dd and dd.DamageType == 'Railgun' then
+            other.LastImpact = self.EntityId
+        end
+
+        return true
     end,
 
     TurnOn = function(self)
@@ -850,7 +867,10 @@ Shield = ClassShield(QCEShield) {
                 local currentHealth = EntityGetHealth(self)
                 local maxHealth = EntityGetMaxHealth(self)
                 if currentHealth < maxHealth and regenRate > 0 then
-                    self.RegenThread = self:ForkThread(self.RegenStartThread)
+                    self.RegenResumeTick = GetGameTick() + 10 + (self.RegenStartTime * 10)
+                    if not self.RegenThread then
+                        self.RegenThread = ForkThread(self.RegenStartThread, self)
+                    end
                 end
             end
 
@@ -866,18 +886,18 @@ Shield = ClassShield(QCEShield) {
 
             WaitTicks(10)
 
-            -- Test in here if we have run out of power
-            while true do
-				WaitTicks(5)
-
-				SetShieldRatio(owner, EntityGetHealth(self) / maxHealth)
+            -- Test in here if we have run out of power (shield ratio is updated on damage/regen events)
+            while not self.Dead do
+                WaitTicks(5)
 
                 if GetResourceConsumed(owner) ~= 1 and GetEconomyStored(aiBrain, 'ENERGY') < 1 then
-					break
-				end
+                    break
+                end
             end
 
-            ChangeState(self, self.EnergyDrainRechargeState)
+            if not self.Dead then
+                ChangeState(self, self.EnergyDrainRechargeState)
+            end
         end,
 
         IsOn = function(self)
@@ -997,7 +1017,6 @@ UnitShield = ClassShield(Shield){
 
     OnCreate = function(self,spec)
 
-        self.Trash = TrashBag()
         self.Owner = spec.Owner
         self.ImpactEffects = EffectTemplate[spec.ImpactEffects]        
         self.CollisionSizeX = spec.CollisionSizeX or 1
@@ -1053,14 +1072,18 @@ UnitShield = ClassShield(Shield){
     end,
 
     OnDestroy = function(self)
-	
+        if self.RegenThread then
+            KillThread(self.RegenThread)
+            self.RegenThread = nil
+        end
+        self.Dead = true
+
         if not self.Owner.MyShield or self.Owner.MyShield:GetEntityId() == self:GetEntityId() then
-		
-	        self.Owner:SetMesh(self.Owner:GetBlueprint().Display.MeshBlueprint, true)
-			
-		end
-		
-		self:UpdateShieldRatio(0)
+            local ownerBp = (self.Owner.BlueprintID and ALLBPS[self.Owner.BlueprintID]) or GetBlueprint(self.Owner)
+            self.Owner:SetMesh(ownerBp.Display.MeshBlueprint, true)
+        end
+
+        self:UpdateShieldRatio(0)
         ChangeState(self, self.DeadState)
     end,
 
@@ -1089,19 +1112,14 @@ AntiArtilleryShield = ClassShield(Shield){
         end
 		
         -- Check DNC list
-		if bp.DoNotCollideList then
-		
-			for _,v in bp.DoNotCollideList do
-			
-				if LOUDENTITY( LOUDPARSE(v), self) then
-				
-					return false
-					
-				end
-				
-			end
-			
-		end
+        if bp.DoNotCollideList then
+            for _, v in bp.DoNotCollideList do
+                local cat = GetParsedCategory(v)
+                if cat and LOUDENTITY(cat, self) then
+                    return false
+                end
+            end
+        end
 		
         if bp.ArtilleryShieldBlocks then
 		
@@ -1182,13 +1200,18 @@ PersonalHunkerShield = ClassShield(Shield) {
     end,
 
     OnDestroy = function(self)
-	
+        if self.RegenThread then
+            KillThread(self.RegenThread)
+            self.RegenThread = nil
+        end
+        self.Dead = true
+
         if not self.Owner.MyShield or self.Owner.MyShield:GetEntityId() == self:GetEntityId() then
-		
-	        SetMesh( self.Owner, self.Owner:GetBlueprint().Display.MeshBlueprint, true)
-		end
-		
-		self:UpdateShieldRatio(0)
+            local ownerBp = (self.Owner.BlueprintID and ALLBPS[self.Owner.BlueprintID]) or GetBlueprint(self.Owner)
+            SetMesh( self.Owner, ownerBp.Display.MeshBlueprint, true)
+        end
+
+        self:UpdateShieldRatio(0)
         ChangeState(self, self.DeadState)
     end,
 
@@ -1201,61 +1224,62 @@ ProjectedShield = ClassShield(Shield) {
         self.MyShieldType = 'Shield'
     end,
 
-    OnDamage =  function(self,instigator,amount,vector,type)
-	
+    OnDamage = function(self,instigator,amount,vector,type)
         --Count how many projectors are going to be receiving the damage.
         local pCount = self:CheckProjectors()
-		
+
         --If there are none, then something has happened and we need to kill the shield.
         if pCount == 0 then
             self.Owner:DestroyShield()
         else
-            
-			ForkThread(self.CreateImpactEffect, self, vector)
+            if (self.ImpactEffects or self.ImpactMeshBp) and Sync.SimData.SimSpeed > -1 and (self.LiveImpactEntities or 0) <= 10 then
+                ForkThread(self.CreateImpactEffect, self, vector)
+            end
 
-            --Calculate the damage now, once, and before we fuck with the numbers.
-            self:DistributeDamage(instigator,amount,vector,type)
+            self:DistributeDamage(instigator,amount,vector,type,pCount)
         end
     end,
 
     CheckProjectors = function(self)
-	
         local pCount = 0
-		
-        for i, projector in self.Owner.Projectors do
-		
-            if IsUnit(projector) and projector.MyShield and projector.MyShield:GetHealth() > 0 then
+        for _, projector in self.Owner.Projectors do
+            if IsUnit(projector) and projector.MyShield and EntityGetHealth(projector.MyShield) > 0 then
                 pCount = pCount + 1
             end
         end
-		
         return pCount
     end,
 
-    DistributeDamage = function(self,instigator,amount,vector,type)
-        local pCount = self:CheckProjectors()
+    DistributeDamage = function(self,instigator,amount,vector,type,pCount)
+        pCount = pCount or self:CheckProjectors()
 
-        if pCount == 0 and not self.Owner.Dead then
-            self.Owner:OnDamage(instigator,amount,vector,type)
+        if pCount == 0 then
+            if not self.Owner.Dead then
+                self.Owner:OnDamage(instigator,amount,vector,type)
+            end
+            return
         end
 
         local damageToDeal = amount / pCount
-        local overKillDamage, ProjectorHealth = 0,0
+        local overKillDamage = 0
 
-        for i, projector in self.Owner.Projectors do
-            ProjectorHealth = projector.MyShield:GetHealth()
-            projector.MyShield:OnDamage(instigator,damageToDeal,vector,type)
-            --If it looked like too much damage, remove it from the projector list, and count the overkill
-            if ProjectorHealth <= damageToDeal then
-                overKillDamage = overKillDamage + LOUDMAX(damageToDeal - ProjectorHealth, 0)
-                projector.ShieldProjectionEnabled = false
-                -- Set cooldown on projector to prevent immediate re-projection
-                projector.ShieldProjectionCooldownTime = GetGameTick() + 300  -- 10 second cooldown (30 ticks/sec)
-                -- Call the correct method name for clearing projections
-                if projector.ClearAllProjections then
-                    projector:ClearAllProjections()
-                elseif projector.ClearShieldProjections then
-                    projector:ClearShieldProjections()
+        for _, projector in self.Owner.Projectors do
+            if IsUnit(projector) and projector.MyShield then
+                local projShield = projector.MyShield
+                local ProjectorHealth = EntityGetHealth(projShield)
+                if ProjectorHealth > 0 then
+                    projShield:OnDamage(instigator,damageToDeal,vector,type)
+                    --If it looked like too much damage, remove it from the projector list, and count the overkill
+                    if ProjectorHealth <= damageToDeal then
+                        overKillDamage = overKillDamage + LOUDMAX(damageToDeal - ProjectorHealth, 0)
+                        projector.ShieldProjectionEnabled = false
+                        projector.ShieldProjectionCooldownTime = GetGameTick() + 300
+                        if projector.ClearAllProjections then
+                            projector:ClearAllProjections()
+                        elseif projector.ClearShieldProjections then
+                            projector:ClearShieldProjections()
+                        end
+                    end
                 end
             end
         end
@@ -1265,64 +1289,63 @@ ProjectedShield = ClassShield(Shield) {
     end,
 
     CreateImpactEffect = function(self, vector)
-
-        local AttachBeamEntityToEntity = AttachBeamEntityToEntity
-        local CreateEmitterAtBone = CreateEmitterAtBone
-        local WaitTicks = coroutine.yield
-
-        if not self.Dead then
-        
-            local army = self.Army
-            
-            local OffsetLength = LOUDSQRT( LOUDPOW( vector[1], 2 ) + LOUDPOW( vector[2], 2 ) + LOUDPOW(vector[3], 2 ) )
-            
-            local ImpactMesh = Entity( self.ImpactEntitySpecs )
-		
-            Warp( ImpactMesh, self:GetPosition())
-		
-            if self.ImpactMeshBp then
-                
-                local vec = VectorCached
-
-                vec[1] = -vector.x
-                vec[2] = -vector.y
-                vec[3] = -vector.z
-                
-                ImpactMesh:SetOrientation(OrientFromDir( vec ),true)            
-
-                ImpactMesh:SetMesh(self.ImpactMeshBp)
-                ImpactMesh:SetDrawScale(self.Size)
-
-            end
-            
-            local beams = {}
-	
-            for i, Pillar in self.Owner.Projectors do
-
-                if self:IsValidBone(0) and Pillar:IsValidBone('Gem') then
-                    beams[i] = AttachBeamEntityToEntity(self, 0, Pillar, 'Gem', army, Pillar:GetBlueprint().Defense.Shield.ShieldTargetBeam)
-                end
-            end
-            
-            if self.ImpactEffects and not self.Dead then
-		
-                for k, v in self.ImpactEffects do
-                    CreateEmitterAtBone( ImpactMesh, -1, army, v ):OffsetEmitter(0,0,OffsetLength)
-                end
-            end
-		
-            WaitTicks(5)
-		
-            for i, v in beams do
-                v:Destroy()
-            end
-		
-            WaitTicks(45)
-        
-            ImpactMesh:Destroy()
-            
+        if self.Dead or EntityBeenDestroyed(self) then
+            return
         end
-        
+
+        self.LiveImpactEntities = (self.LiveImpactEntities or 0) + 1
+        local army = self.Army
+        local OffsetLength = 0
+        if vector then
+            local vx = vector[1] or 0
+            local vy = vector[2] or 0
+            local vz = vector[3] or 0
+            OffsetLength = LOUDSQRT(vx * vx + vy * vy + vz * vz)
+        end
+
+        local ImpactMesh = Entity( self.ImpactEntitySpecs )
+        local vc = VectorCached
+        vc[1], vc[2], vc[3] = EntityGetPositionXYZ(self)
+        Warp( ImpactMesh, vc )
+
+        if self.ImpactMeshBp then
+            if vector then
+                vc[1] = -vector[1]
+                vc[2] = -vector[2]
+                vc[3] = -vector[3]
+                EntitySetOrientation(ImpactMesh, OrientFromDir(vc), true)
+            end
+            EntitySetMesh(ImpactMesh, self.ImpactMeshBp)
+            EntitySetDrawScale(ImpactMesh, self.Size)
+        end
+
+        local beams = {}
+        for i, Pillar in self.Owner.Projectors do
+            if IsUnit(Pillar) and self:IsValidBone(0) and Pillar:IsValidBone('Gem') then
+                local pBp = (Pillar.BlueprintID and ALLBPS[Pillar.BlueprintID]) or GetBlueprint(Pillar)
+                beams[i] = AttachBeamEntityToEntity(self, 0, Pillar, 'Gem', army, pBp.Defense.Shield.ShieldTargetBeam)
+            end
+        end
+
+        if self.ImpactEffects and not self.Dead then
+            for _, v in self.ImpactEffects do
+                local emit = CreateEmitterAtBone( ImpactMesh, -1, army, v )
+                if OffsetLength > 0 then
+                    IEffectOffsetEmitter(emit, 0, 0, OffsetLength)
+                end
+            end
+        end
+
+        WaitTicks(5)
+
+        for _, v in beams do
+            v:Destroy()
+        end
+
+        WaitTicks(45)
+
+        EntityDestroy(ImpactMesh)
+        self.LiveImpactEntities = self.LiveImpactEntities - 1
     end,
 
     OnCollisionCheck = function(self,other)
