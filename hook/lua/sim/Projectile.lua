@@ -1,41 +1,11 @@
 QCEProjectile = Projectile
 Projectile = ClassProjectile(QCEProjectile) {
+    M28QCEOnImpactChainsM28 = true,
+
     OnCreate = function(self, InWater)
-
-		local bp = GetBlueprint(self)
-        
-        local AudioExist        = bp.Audio.ExistLoop or false
-        local TrackTargetGround = bp.Physics.TrackTargetGround or false
-        
-        self.Army = GetArmy(self)        
-        self.BlueprintID = bp.BlueprintId or false
         self.Launcher = self:GetLauncher()
-		
-        SetMaxHealth( self, bp.Defense.MaxHealth or 1)
-        SetHealth( self, self, GetMaxHealth(self))
-
-        if AudioExist then
-            self:SetAmbientSound( AudioExist, nil)
-        end
-        
-        if TrackTargetGround then
-		
-            local pos = GetCurrentTargetPosition(self)
-			
-            pos[2] = GetSurfaceHeight( pos[1], pos[3] )
-            self:SetNewTargetGround(pos)
-        end
-
-		if ScenarioInfo.ProjectileDialog then
-
-            if self.BlueprintID then
-                LOG("*AI DEBUG Projectile OnCreate BlueprintID is "..repr(self.BlueprintID) )
-            else
-                LOG("*AI DEBUG Projectile OnCreate BlueprintID is FALSE "..repr(bp) )
-            end
-
-		end
-
+        QCEProjectile.OnCreate(self, InWater)
+        local bp = GetBlueprint(self)
         if bp.Physics.TrackTargetGround == true then
             ForkThread(self.OnTrackTargetGround, self)
         end
@@ -43,7 +13,10 @@ Projectile = ClassProjectile(QCEProjectile) {
 
     --- Credits to FAF
     OnTrackTargetGround = function(self)
-        local target = self.OriginalTarget or self:GetTrackingTarget() or self.Launcher:GetTargetEntity()
+        if QCEProjectile.OnTrackTargetGround then
+            QCEProjectile.OnTrackTargetGround(self)
+        end
+        local target = self.OriginalTarget or self:GetTrackingTarget() or (self.Launcher and self.Launcher:GetTargetEntity())
         if target and IsUnit(target) then
 
             local unitBlueprint = target.bp
@@ -113,6 +86,9 @@ Projectile = ClassProjectile(QCEProjectile) {
     end,
 
     OnImpact = function(self, targetType, targetEntity)
+        if self.OnM28Impact then
+            self:OnM28Impact(targetType, targetEntity)
+        end
         
         local ProjectileDialog = ScenarioInfo.ProjectileDialog
         local VectorCached     = Vector(0, 0, 0)
