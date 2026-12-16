@@ -1,3 +1,18 @@
+local QCEWrapText = import('/lua/maui/text.lua').WrapText
+local QCEWeaponDpsCache = {}
+
+local function GetCachedWeaponDps(weapon)
+	local cached = QCEWeaponDpsCache[weapon]
+	if not cached then
+		if not rawget(_G, 'PhxLib') then
+			doscript '/lua/PhxLib.lua'
+		end
+		cached = PhxLib.PhxWeapDPS(weapon)
+		QCEWeaponDpsCache[weapon] = cached
+	end
+	return cached
+end
+
 function WrapAndPlaceText(air, physics, intel, weapons, abilities, capCost, text, control)
 	
 	-- Create the table of text to be displayed once populated.
@@ -10,7 +25,7 @@ function WrapAndPlaceText(air, physics, intel, weapons, abilities, capCost, text
 	local cap_line = -1
 	
 	if text ~= nil then
-		textLines = import('/lua/maui/text.lua').WrapText(text, control.Value[1].Width(), function(text) 
+		textLines = QCEWrapText(text, control.Value[1].Width(), function(text) 
 			return control.Value[1]:GetStringAdvance(text) 
 		end)
 	end
@@ -44,9 +59,6 @@ function WrapAndPlaceText(air, physics, intel, weapons, abilities, capCost, text
 	local weapon_start = table.getn(textLines)
 	
 	if weapons and not table.empty(weapons) then
-		-- Import PhoenixMT's DPS Calculator script.
-		doscript '/lua/PhxLib.lua'
-
 		-- Used for comparing last weapon checked.
 		local lastWeaponDmg = 0
 		local lastWeaponDPS = 0
@@ -75,6 +87,9 @@ function WrapAndPlaceText(air, physics, intel, weapons, abilities, capCost, text
 		for i, weapon in weapons do
 			-- Check for DummyWeapon Label (Used by Paragons for Range Rings).
 			if not LOUDFIND(weapon.Label, 'Dummy') and not LOUDFIND(weapon.Label, 'Tractor') and not LOUDFIND(weapon.Label, 'Painter') then
+				local weapDpsInfo = GetCachedWeaponDps(weapon)
+				local weapDpsRounded = LOUDFLOOR(weapDpsInfo.DPS + 0.5)
+				local weapROF = weapDpsInfo.RateOfFire
 				-- Check for RangeCategories.
 				if weapon.RangeCategory ~= nil then
 					if weapon.RangeCategory == 'UWRC_DirectFire' then
@@ -248,7 +263,7 @@ function WrapAndPlaceText(air, physics, intel, weapons, abilities, capCost, text
 							end
 							
 							-- Concat DPS, calculated from PhxLib.
-							weaponText = (weaponText .. ", DPS: " .. LOUD_ThouCheck(LOUDFLOOR(PhxLib.PhxWeapDPS(weapon).DPS + 0.5)))
+							weaponText = (weaponText .. ", DPS: " .. LOUD_ThouCheck(weapDpsRounded))
 						
 							-- Check DamageRadius and concat.
 							if weapon.DamageRadius > 0 then
@@ -266,20 +281,14 @@ function WrapAndPlaceText(air, physics, intel, weapons, abilities, capCost, text
 								weaponText = (weaponText .. " {"):gsub(",", " ")
 
 								-- Show RoF for Countermeasure weapons.
-								if PhxLib.PhxWeapDPS(weapon).RateOfFire > 0 then
-									weaponText = (weaponText .. " RoF: " .. LOUDFORMAT("%.2f", PhxLib.PhxWeapDPS(weapon).RateOfFire) .. "/s"):gsub("%.?0+$", "")
+								if weapROF > 0 then
+									weaponText = (weaponText .. " RoF: " .. LOUDFORMAT("%.2f", weapROF) .. "/s"):gsub("%.?0+$", "")
 								end
 							end
 							-- Special case for Melee weapons, only showing Damage.
 							if wepCategory == "Melee" then
 								weaponText = (weaponText .. " { Dmg: " .. LOUD_ThouCheck(weapon.Damage))
 							end
-						end
-						
-						-- Check RateOfFire and concat.
-						-- (NOTE: Commented out for now. DPS can infer ROF well enough and we have limited real-estate in the rollover box until someone figures out how to extend its width limit.)
-						if PhxLib.PhxWeapDPS(weapon).RateOfFire > 0 then
-						--	weaponText = (weaponText .. ", RoF: " .. LOUDFORMAT("%.2f", weapon.RateOfFire) .. "/s"):gsub("%.?0+$", "")
 						end
 						
 						-- Check Min/Max Radius and concat.
@@ -296,7 +305,7 @@ function WrapAndPlaceText(air, physics, intel, weapons, abilities, capCost, text
 
 						-- Check duplicate weapons. We compare lots of values here, 
 						-- any slight difference should be considered a different weapon. 
-						if weapon.Damage == lastWeaponDmg and LOUDFLOOR(PhxLib.PhxWeapDPS(weapon).DPS + 0.5) == lastWeaponDPS and weapon.ProjectilesPerOnFire == lastWeaponPPOF and weapon.DoTPulses == lastWeaponDoT and weapon.DamageRadius == lastWeaponDmgRad and weapon.MinRadius == lastWeaponMinRad and weapon.MaxRadius == lastWeaponMaxRad and weapon.DamageFriendly == lastWeaponFF and PhxLib.PhxWeapDPS(weapon).RateOfFire == lastWeaponROF and weapon.CollideFriendly == lastWeaponCF and weapon.TargetRestrictOnlyAllow == lastWeaponTarget then
+						if weapon.Damage == lastWeaponDmg and weapDpsRounded == lastWeaponDPS and weapon.ProjectilesPerOnFire == lastWeaponPPOF and weapon.DoTPulses == lastWeaponDoT and weapon.DamageRadius == lastWeaponDmgRad and weapon.MinRadius == lastWeaponMinRad and weapon.MaxRadius == lastWeaponMaxRad and weapon.DamageFriendly == lastWeaponFF and weapROF == lastWeaponROF and weapon.CollideFriendly == lastWeaponCF and weapon.TargetRestrictOnlyAllow == lastWeaponTarget then
 							dupWeaponCount = dupWeaponCount + 1
 							-- Remove the old line, to insert the new one with the updated weapon count.
 							table.remove(textLines, table.getn(textLines))
@@ -311,11 +320,11 @@ function WrapAndPlaceText(air, physics, intel, weapons, abilities, capCost, text
 				
 				-- Set lastWeapon stuff.
 				lastWeaponDmg = weapon.Damage
-				lastWeaponDPS = LOUDFLOOR(PhxLib.PhxWeapDPS(weapon).DPS + 0.5)
+				lastWeaponDPS = weapDpsRounded
 				lastWeaponPPOF = weapon.ProjectilesPerOnFire
 				lastWeaponDoT = weapon.DoTPulses
 				lastWeaponDmgRad = weapon.DamageRadius
-				lastWeaponROF = PhxLib.PhxWeapDPS(weapon).RateOfFire
+				lastWeaponROF = weapROF
 				lastWeaponMinRad = weapon.MinRadius
 				lastWeaponMaxRad = weapon.MaxRadius
 				lastWeaponFF = weapon.DamageFriendly
@@ -398,6 +407,8 @@ function WrapAndPlaceText(air, physics, intel, weapons, abilities, capCost, text
 	end
 	cap_line = table.getn(textLines)
 
+	local lineCount = table.getn(textLines)
+
 	for i, v in textLines do
 	
 		local index = i
@@ -432,25 +443,26 @@ function WrapAndPlaceText(air, physics, intel, weapons, abilities, capCost, text
 			control.Value[index]:SetFont(UIUtil.bodyFont, 11)
 		elseif index > weapon_start and index <= weapon_end then
 			control.Value[index]:SetFont(UIUtil.bodyFont, 11)
-			if LOUDFIND(tostring(v), "Direct") then	-- Direct Fire
+			local lineStr = tostring(v)
+			if LOUDFIND(lineStr, "Direct") then	-- Direct Fire
 				control.Value[index]:SetColor('ffff3333')
-			elseif LOUDFIND(tostring(v), "Indirect") then -- Indirect Fire
+			elseif LOUDFIND(lineStr, "Indirect") then -- Indirect Fire
 				control.Value[index]:SetColor('ffffff00')
-			elseif LOUDFIND(tostring(v), "Anti Navy") then -- Anti Navy
+			elseif LOUDFIND(lineStr, "Anti Navy") then -- Anti Navy
 				control.Value[index]:SetColor('ff00ff00')
-			elseif LOUDFIND(tostring(v), "Anti Air") then -- Anti Air
+			elseif LOUDFIND(lineStr, "Anti Air") then -- Anti Air
 				control.Value[index]:SetColor('ff00ffff')
-			elseif LOUDFIND(tostring(v), " Defense") then -- Countermeasure
+			elseif LOUDFIND(lineStr, " Defense") then -- Countermeasure
 				control.Value[index]:SetColor('ffffa500')
-			elseif LOUDFIND(tostring(v), "Nuke") then -- Nuke
+			elseif LOUDFIND(lineStr, "Nuke") then -- Nuke
 				control.Value[index]:SetColor('ffffa500')
-			elseif LOUDFIND(tostring(v), "Crash") then -- Air Crash
+			elseif LOUDFIND(lineStr, "Crash") then -- Air Crash
 				control.Value[index]:SetColor('ffb077ff')
-			elseif LOUDFIND(tostring(v), "Volatile") then -- Volatile
+			elseif LOUDFIND(lineStr, "Volatile") then -- Volatile
 				control.Value[index]:SetColor('ffb077ff')
-			elseif LOUDFIND(tostring(v), "Suicide") then -- Kamikaze/Suicide
+			elseif LOUDFIND(lineStr, "Suicide") then -- Kamikaze/Suicide
 				control.Value[index]:SetColor('ffb077ff')
-			elseif LOUDFIND(tostring(v), "Melee") then	-- Melee
+			elseif LOUDFIND(lineStr, "Melee") then	-- Melee
 				control.Value[index]:SetColor('ffff3333')
 			else
 				control.Value[index]:SetColor('ff909090')
@@ -462,15 +474,13 @@ function WrapAndPlaceText(air, physics, intel, weapons, abilities, capCost, text
 			control.Value[index]:SetColor(UIUtil.fontColor)
 			control.Value[index]:SetFont(UIUtil.bodyFont, 12)
 		end
-		
-		control.Height:Set(function() return (math.max(table.getsize(textLines), 4) * control.Value[1].Height()) + LayoutHelpers.ScaleNumber(30) end)
 	end
+
+	local heightLines = math.max(lineCount, 4)
+	control.Height:Set(function() return (heightLines * control.Value[1].Height()) + LayoutHelpers.ScaleNumber(30) end)
 	
 	for i, v in control.Value do
-	
-		local index = i
-		
-		if index > table.getsize(textLines) then
+		if i > lineCount then
 			v:SetText("")
 		end
 	end
