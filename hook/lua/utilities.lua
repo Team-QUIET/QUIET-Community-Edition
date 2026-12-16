@@ -1,25 +1,31 @@
-function GetTrueEnemyUnitsInSphere(unit, position, radius, categories)
-    local x1 = position.x - radius
-    local y1 = position.y - radius
-    local z1 = position.z - radius
-    local x2 = position.x + radius
-    local y2 = position.y + radius
-    local z2 = position.z + radius
-    local UnitsinRec = GetUnitsInRect(x1, z1, x2, z2)
+function GetTrueEnemyUnitsInSphere(unit, position, radius, category)
+    local px = position[1] or position.x
+    local py = position[2] or position.y
+    local pz = position[3] or position.z
+    local UnitsinRec = GetUnitsInRect(px - radius, pz - radius, px + radius, pz + radius)
 
     -- Check for empty rectangle
     if not UnitsinRec then
         return UnitsinRec
     end
 
+    local unitArmy = unit and (unit.Army or unit:GetArmy())
+    local filterCat = category or categories.ALLUNITS
+    local radiusSq = radius * radius
     local RadEntities = {}
+    local count = 0
+
     for _, v in UnitsinRec do
-        local dist = VDist3(position, v:GetPosition())
-        local vArmy = v.Army
-        -- The IsAlly errors in LOUD but not FAF unsure why?
-        -- I assume the data structure is different inside the Unit so we need to figure out a way to compare the two armies
-        if unit.Army ~= vArmy and --[[not IsAlly(unit.Army, vArmy) and]] dist <= radius and EntityCategoryContains(categories or categories.ALLUNITS, v) then
-            table.insert(RadEntities, v)
+        local vArmy = v.Army or v:GetArmy()
+        if unitArmy and vArmy and unitArmy ~= vArmy and IsEnemy(unitArmy, vArmy) then
+            local vPos = v:GetPosition()
+            local dx = vPos[1] - px
+            local dy = vPos[2] - py
+            local dz = vPos[3] - pz
+            if (dx * dx + dy * dy + dz * dz) <= radiusSq and EntityCategoryContains(filterCat, v) then
+                count = count + 1
+                RadEntities[count] = v
+            end
         end
     end
 

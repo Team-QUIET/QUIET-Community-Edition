@@ -528,3 +528,66 @@ function CreateResources()
 	LOG("*AI DEBUG Created Resources and used "..( (gcinfo() - memstart)*1024 ).." bytes")
 	
 end
+
+-- Single-pass blueprint cleanup in CreateProps (avoids 3 redundant full copies of __blueprints at match start).
+function CreateProps()
+    LOG("*AI DEBUG Creating Props")
+
+    local props = ScenarioInfo.Env.Scenario['Props']
+    local skipMass = ScenarioInfo.MetalWorld or ScenarioInfo.MassPointRNG
+    if props then
+        for _, tblData in pairs(props) do
+            if not (skipMass and tblData.type == "Mass") then
+                CreatePropHPR(tblData.prop, tblData.Position[1], tblData.Position[2], tblData.Position[3], tblData.Orientation[1], tblData.Orientation[2], tblData.Orientation[3])
+            end
+        end
+    end
+
+    ScenarioInfo.Env.Scenario['Props'] = nil
+
+    local LOUDINSERT = table.insert
+    local type = type
+    local find = string.find
+    local gsub = string.gsub
+    local bps = __blueprints
+
+    local count = 0
+    local countb = 0
+
+    for id, bp in bps do
+        if bp ~= nil and id ~= bp.BlueprintId then
+            local bpid = bp.BlueprintId
+            bps[id] = bps[bpid] or bp
+
+            if bpid and (find(bpid, "/props/") or find(bpid, "/effects/")) then
+                count = count + 1
+                bps[bpid] = nil
+
+                if find(bpid, "/effects/") then
+                    countb = countb + 1
+                    bps[id] = nil
+                elseif find(bpid, "/trees/groups/") then
+                    bps[id].SingleTreeDir = gsub(bpid, "[^/]*/[^/]*$", "")
+                end
+            end
+        end
+    end
+
+    LOG("*AI DEBUG removed " .. count .. " blueprints by blueprintID and " .. countb .. " blueprints by id")
+
+    local compacted = {}
+    for k, v in bps do
+        if v ~= nil then
+            if type(k) == 'string' then
+                compacted[k] = v
+            else
+                LOUDINSERT(compacted, v)
+            end
+        end
+    end
+
+    __blueprints = compacted
+
+    LOG("*AI DEBUG __Blueprints rebuilt with " .. table.getn(__blueprints))
+    LOG("*AI DEBUG After clearing duplicates - used " .. (gcinfo() * 1024) .. " bytes")
+end

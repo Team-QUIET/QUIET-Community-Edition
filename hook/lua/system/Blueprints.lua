@@ -16,14 +16,63 @@ do
 	local MathSqrt = math.sqrt
 
 	local StringFind = string.find
+	local StringLower = string.lower
+	local StringFormat = string.format
 
 	local weaponTargetCheckUpperLimit = 6000
+
+	local BLUEPRINT_INTEL_OGRIDS = {
+		CloakFieldRadius = 4,
+		OmniRadius = 4,
+		RadarRadius = 4,
+		RadarStealthFieldRadius = 4,
+		SonarRadius = 4,
+		SonarStealthFieldRadius = 4,
+		WaterVisionRadius = 4,
+		VisionRadius = 2,
+	}
+
+	local FORMATION_LAYERS = {
+		{ category = 'LAND', identifier = 'Land' },
+		{ category = 'AIR', identifier = 'Air' },
+		{ category = 'NAVAL', identifier = 'Naval' },
+		{ category = 'SUBMERSIBLE', identifier = 'Submersible' },
+	}
+
+	local NOTIFICATION_FACTIONS = { 'UEF', 'Aeon', 'Cybran', 'Seraphim' }
+
+	local SILO_T3_BUILDERS = {
+		'BUILTBYTIER3COMMANDER',
+		'BUILTBYTIER3ENGINEER',
+	}
+
+	local function CompareRangeDamageDesc(e1, e2)
+		return e1.Damage > e2.Damage
+	end
+
+	local function BuildCategoriesHashes(units)
+		for _, bp in units do
+			local cats = bp.Categories
+			local hash = {}
+			local count = 0
+			if cats then
+				count = TableGetn(cats)
+				for _, category in pairs(cats) do
+					hash[category] = true
+				end
+			end
+			hash[bp.BlueprintId or 'nope'] = true
+			bp.CategoriesHash = hash
+			bp.CategoriesCount = count
+		end
+	end
 
 	local OldModBlueprints = ModBlueprints
 
 	function ModBlueprints(all_blueprints)
 		OldModBlueprints(all_blueprints)
 		--
+		BuildCategoriesHashes(all_blueprints.Unit)
 		BalanceAlterations(all_blueprints)
 		UnitAlterations(all_blueprints)
 		ReclaimAlterations(all_blueprints)
@@ -95,72 +144,105 @@ do
 	--
 	-- Technical detail: The LOD values of props in the blueprint are now ignored.
 	--=======================================
-	local function CalculateLODOfProp(prop)
+	local function ApplyPropLODs(mesh, lod)
+		if mesh and mesh.LODs then
+			local lods = mesh.LODs
+			local n = TableGetn(lods)
+			for k = 1, n do
+				local factor = (k / n) * (k / n)
+				lods[k].LODCutoff = factor * lod + 50
+			end
+		end
+	end
+
+	local function ApplyUnitLODs(mesh, lod)
+		if mesh and mesh.LODs then
+			local lods = mesh.LODs
+			local n = TableGetn(lods)
+			local ln = n + 1
+			for k = 1, n do
+				local lk = k + 1
+				local factor = (lk / ln) * (lk / ln)
+				lods[k].LODCutoff = factor * lod + 50
+			end
+		end
+	end
+
+	local function CalculateLODOfProp(prop, meshes)
 		local sx = prop.SizeX or 1
 		local sy = prop.SizeY or 1
 		local sz = prop.SizeZ or 1
-	
+
 		-- give more emphasis to the x / z value as that is easier to see in the average camera angle
 		local weighted = 0.40 * sx + 0.2 * sy + 0.4 * sz
 		if prop.ScriptClass == 'Tree' or prop.ScriptClass == 'TreeGroup' then
 			weighted = 3
 		end
-	
+
 		-- https://www.desmos.com/calculator (1.1 * sqrt(100 * 500 * x))
 		local lod = 1.10 * MathSqrt(100 * 500 * weighted)
-	
-		if prop.Display and prop.Display.Mesh and prop.Display.Mesh.LODs then
-			local n = table.getn(prop.Display.Mesh.LODs)
-			for k = 1, n do
-				local data = prop.Display.Mesh.LODs[k]
-	
-				-- https://www.desmos.com/calculator (x * x)
-				local factor = (k / n) * (k / n)
-				local LODCutoff = factor * lod + 50
-				-- LOG(string.format("(%s) / %d: %d -> %d", unit.BlueprintId, k, data.LODCutoff, LODCutoff))
-				data.LODCutoff = LODCutoff
+
+		local disp = prop.Display
+		if disp then
+			local inlineMesh = disp.Mesh
+			ApplyPropLODs(inlineMesh, lod)
+			if meshes then
+				local meshId = disp.MeshBlueprint
+				if meshId then
+					local regMesh = meshes[meshId]
+					if regMesh and regMesh ~= inlineMesh then
+						ApplyPropLODs(regMesh, lod)
+					end
+				end
+				local wreckId = disp.MeshBlueprintWrecked
+				if wreckId and meshes[wreckId] then
+					ApplyPropLODs(meshes[wreckId], lod)
+				end
 			end
 		end
 	end
 
-	local function CalculateLODOfUnit(unit)
-		local sx = unit.Physics.SkirtSizeX or unit.SizeX or 1
+	local function CalculateLODOfUnit(unit, meshes)
+		local phys = unit.Physics
+		local sx = (phys and phys.SkirtSizeX) or unit.SizeX or 1
 		local sy = unit.SizeY or 1
-		local sz = unit.Physics.SkirtSizeZ or unit.SizeZ or 1
-	
+		local sz = (phys and phys.SkirtSizeZ) or unit.SizeZ or 1
+
 		-- give more emphasis to the x / z value as that is easier to see in the average camera angle
 		local weighted = 0.40 * sx + 0.2 * sy + 0.4 * sz
-	
+
 		-- https://www.desmos.com/calculator (0.7 * sqrt(100 * 500 * x))
 		local lod = 0.7 * MathSqrt(100 * 500 * weighted)
-	
-		if unit.Display and unit.Display.Mesh and unit.Display.Mesh.LODs then
-			local n = table.getn(unit.Display.Mesh.LODs)
-			for k = 1, n do
-				local data = unit.Display.Mesh.LODs[k]
-	
-				-- slight offset to give more preference to LOD0
-				local lk = k + 1
-				local ln = n + 1
-	
-				-- https://www.desmos.com/calculator (x * x)
-				local factor = (lk / ln) * (lk / ln)
-				local LODCutoff = factor * lod + 50
-				-- LOG(string.format("(%s) / %d: %d -> %d", unit.BlueprintId, k, data.LODCutoff, LODCutoff))
-				data.LODCutoff = LODCutoff
+
+		local disp = unit.Display
+		if disp then
+			local inlineMesh = disp.Mesh
+			ApplyUnitLODs(inlineMesh, lod)
+			if meshes then
+				local meshId = disp.MeshBlueprint
+				if meshId then
+					local regMesh = meshes[meshId]
+					if regMesh and regMesh ~= inlineMesh then
+						ApplyUnitLODs(regMesh, lod)
+					end
+				end
+				local wreckId = disp.MeshBlueprintWrecked
+				if wreckId and meshes[wreckId] then
+					ApplyUnitLODs(meshes[wreckId], lod)
+				end
 			end
 		end
 	end
 
-	local function CalculateLODsOfProps(props)
+	local function CalculateLODsOfProps(props, meshes)
 		for _, prop in props do
-			CalculateLODOfProp(prop)
+			CalculateLODOfProp(prop, meshes)
 		end
 	end
 
-	local function CalculateLODsOfUnits(units)
+	local function CalculateLODsOfUnits(units, meshes)
 		for _, unit in units do
-			CalculateLODOfUnit(unit)
+			CalculateLODOfUnit(unit, meshes)
 		end
 	end
 
@@ -209,28 +291,48 @@ do
 	-- To Various Functions
 	--=======================================
 	function ProcessWeaponAlterations(all_blueprints, units)
-		local StringLower = string.lower
-	
 		local unitsToSkip = {
 			daa0206 = true,
 		}
-	
+
+		-- Pre-index projectiles by lowercase Source once (O(P)) instead of scanning per weapon (O(W*P)).
+		local projectilesBySource = {}
+		if all_blueprints.Projectile then
+			for _, proj in all_blueprints.Projectile do
+				local src = proj.Source
+				if src then
+					projectilesBySource[StringLower(src)] = proj
+				end
+			end
+		end
+
 		for _, unit in units do
-			if not unitsToSkip[StringLower(unit.bp.BlueprintId or "")] then
+			local bpId = unit.BlueprintId
+			if not (bpId and unitsToSkip[StringLower(bpId)]) then
 				if unit.Weapon then
 					for _, weapon in unit.Weapon do
 						if not weapon.DummyWeapon then
-	
-							local projectile
-							local projectileId = string.lower(tostring(weapon.ProjectileId))
-							for k, projectile in all_blueprints.Projectile do
-								if string.lower(tostring(projectile.Source)) == projectileId then
-									projectile = projectile
-									break
+							local projectileId = weapon.ProjectileId
+							local proj = projectileId and projectilesBySource[StringLower(projectileId)] or nil
+							WeaponAlterations(unit, weapon, proj)
+						end
+					end
+
+					-- Check unit-level intel grid alignment once per unit instead of once per weapon.
+					if unit.Intel then
+						for nameIntel, radius in pairs(unit.Intel) do
+							local ogrids = BLUEPRINT_INTEL_OGRIDS[nameIntel]
+							if ogrids then
+								local radiusOnGrid = MathFloor(radius / ogrids) * ogrids
+								if radiusOnGrid ~= radius then
+									WARN(
+										StringFormat(
+											"Intel radius of %s (= %d) for %s does not match intel grid (%d ogrids), should be either %d or %d",
+											tostring(bpId), radius, nameIntel, ogrids, radiusOnGrid, radiusOnGrid + ogrids
+										)
+									)
 								end
 							end
-	
-							WeaponAlterations(unit, weapon, projectile)
 						end
 					end
 				end
@@ -241,68 +343,42 @@ do
 	function AddFormationData(unitBlueprint)
 		-- add formation sorting index
 		if not unitBlueprint.Formation then
-			unitBlueprint.Formation = { }
-	
-			if not unitBlueprint.Formation.Layer then
-                for _, pair in ipairs({
-                    {category = 'LAND', identifier = 'Land'},
-                    {category = 'AIR', identifier = 'Air'},
-                    {category = 'NAVAL', identifier = 'Naval'},
-                    {category = 'SUBMERSIBLE', identifier = 'Submersible'},
-                }) do
-                    if unitBlueprint.CategoriesHash[pair.category] then
-                        unitBlueprint.Formation.Layer = pair.identifier
-                        --LOG('Formation Layer: ' .. pair.identifier .. ' - ' .. unitBlueprint.BlueprintId)
-                        break
-                    end
-                end
-            end 
-	
-			if not unitBlueprint.Formation.SortingIndex then
+			local formation = {}
+			unitBlueprint.Formation = formation
+			local cats = unitBlueprint.CategoriesHash
+
+			if cats then
+				for _, pair in ipairs(FORMATION_LAYERS) do
+					if cats[pair.category] then
+						formation.Layer = pair.identifier
+						break
+					end
+				end
+
 				local formationSortingIndex = 0
-	
-				if unitBlueprint.CategoriesHash["COMMAND"] then
+				if cats["COMMAND"] then
 					formationSortingIndex = 0
-	
-				elseif unitBlueprint.CategoriesHash['TECH1'] then
-					formationSortingIndex = 1
-	
-					-- basic mod support for tech 1 experimentals
-					if unitBlueprint.CategoriesHash['EXPERIMENTAL'] then
-						formationSortingIndex = 1.5
-					end
-	
-				elseif unitBlueprint.CategoriesHash['TECH2'] then
-					formationSortingIndex = 2
-	
-					-- basic mod support for tech 2 experimentals
-					if unitBlueprint.CategoriesHash['EXPERIMENTAL'] then
-						formationSortingIndex = 2.5
-					end
-				elseif unitBlueprint.CategoriesHash['TECH3'] then
-					formationSortingIndex = 3
-	
-					-- basic mod support for tech 3 experimentals
-					if unitBlueprint.CategoriesHash['EXPERIMENTAL'] then
-						formationSortingIndex = 3.5
-					end
-				elseif unitBlueprint.CategoriesHash['EXPERIMENTAL'] then
+				elseif cats['TECH1'] then
+					formationSortingIndex = cats['EXPERIMENTAL'] and 1.5 or 1
+				elseif cats['TECH2'] then
+					formationSortingIndex = cats['EXPERIMENTAL'] and 2.5 or 2
+				elseif cats['TECH3'] then
+					formationSortingIndex = cats['EXPERIMENTAL'] and 3.5 or 3
+				elseif cats['EXPERIMENTAL'] then
 					formationSortingIndex = 4
 				end
-	
-				-- always put these at the back
-	
+
 				local sizeX = unitBlueprint.SizeX or 1
 				local sizeZ = unitBlueprint.SizeZ or 1
-				--LOG(unitBlueprint.BlueprintId .. ' : SizeX : ' .. sizeX .. ' SizeZ : ' .. sizeZ)
-				unitBlueprint.Formation.SortingIndex = formationSortingIndex + 0.1 * math.max(sizeX, sizeZ)
+				formation.SortingIndex = formationSortingIndex + 0.1 * MathMax(sizeX, sizeZ)
 			end
 		end
 	end
 
 	function ProcessLODs(all_blueprints)
-		CalculateLODsOfUnits(all_blueprints.Prop)
-		CalculateLODsOfProps(all_blueprints.Unit)
+		local meshes = all_blueprints.Mesh
+		CalculateLODsOfUnits(all_blueprints.Unit, meshes)
+		CalculateLODsOfProps(all_blueprints.Prop, meshes)
 	end
 
 	--=======================================
@@ -317,10 +393,7 @@ do
 
 		for id, bp in all_blueprints.Unit do
 			if bp.Categories then
-				local cats = {}
-				for k, cat in pairs(bp.Categories) do
-					cats[cat] = true
-				end
+				local cats = bp.CategoriesHash
 
 				if cats.LAND and cats.MOBILE then
 					-- Uniform Scale universally to make t2 & t3 more mobile
@@ -408,24 +481,19 @@ do
 				end
 
 				-- Adds DRAGBUILD to all Units
-				local CatsMisc = {
-					'DRAGBUILD',
-				}
-				for i, cat in CatsMisc do
-					if not cats[cat] then
-						table.insert(bp.Categories, cat)
-					end
+				if not cats.DRAGBUILD then
+					TableInsert(bp.Categories, 'DRAGBUILD')
+					cats.DRAGBUILD = true
+					bp.CategoriesCount = (bp.CategoriesCount or 0) + 1
 				end
 
 				-- Adds TIER3 Build Capabilities for Nuke & SMDs
-				local CatsMisc = {
-					"BUILTBYTIER3COMMANDER",
-        			"BUILTBYTIER3ENGINEER",
-				}
-				if cats.SILO and cats.NUKE and cats.STRATEGIC and cats.STRUCTURE and cats.TECH3 or cats.SILO and cats.ANTIMISSILE and cats.DEFENSE and cats.STRUCTURE and cats.TECH3 then
-					for i, cat in CatsMisc do
+				if (cats.SILO and cats.NUKE and cats.STRATEGIC and cats.STRUCTURE and cats.TECH3) or (cats.SILO and cats.ANTIMISSILE and cats.DEFENSE and cats.STRUCTURE and cats.TECH3) then
+					for _, cat in SILO_T3_BUILDERS do
 						if not cats[cat] then
-							table.insert(bp.Categories, cat)
+							TableInsert(bp.Categories, cat)
+							cats[cat] = true
+							bp.CategoriesCount = (bp.CategoriesCount or 0) + 1
 						end
 					end
 				end
@@ -519,17 +587,36 @@ do
 	--=======================================
 	function UnitAlterations(all_blueprints)
 		for id, bp in all_blueprints.Unit do
-			-- create hash tables for quick lookup
-			bp.CategoriesCount = 0
-			bp.CategoriesHash = {}
-			if bp.Categories then
-				bp.CategoriesCount = table.getn(bp.Categories)
-				for k, category in pairs(bp.Categories) do
-					bp.CategoriesHash[category] = true
+			local cats = bp.CategoriesHash
+			if not cats then
+				cats = {}
+				bp.CategoriesHash = cats
+				bp.CategoriesCount = 0
+				if bp.Categories then
+					bp.CategoriesCount = TableGetn(bp.Categories)
+					for _, category in pairs(bp.Categories) do
+						cats[category] = true
+					end
+				end
+				cats[bp.BlueprintId or 'nope'] = true
+			end
+
+			-- Pre-compute HQ factory metadata once at blueprint load so Unit.OnStopBeingBuilt is O(1).
+			if cats.FACTORY and cats.STRUCTURE and cats.RESEARCH then
+				local hqTech = nil
+				if cats.BUILTBYTIER1FACTORY and cats.TECH2 then
+					hqTech = 2
+				elseif cats.BUILTBYTIER2FACTORY and cats.TECH3 then
+					hqTech = 3
+				end
+				if hqTech then
+					local hqType = cats.LAND and 'LAND' or (cats.AIR and 'AIR') or (cats.NAVAL and 'NAVAL') or nil
+					if hqType then
+						bp.QCEHQFactoryType = hqType
+						bp.QCEHQTechLevel = hqTech
+					end
 				end
 			end
-		
-			bp.CategoriesHash[bp.BlueprintId or 'nope'] = true
 		
 			-- sanitize guard scan radius
 		
@@ -712,7 +799,7 @@ do
 					}
 				}
 
-				table.sort(array, function(e1, e2) return e1.Damage > e2.Damage end)
+				table.sort(array, CompareRangeDamageDesc)
 				local factor = array[1].Damage
 
 				for category, damage in pairs(damagePerRangeCategory) do
@@ -767,36 +854,11 @@ do
 	-- This is for Weapon Alterations that do not belong in BalanceAlterations or UnitAlterations
 	--=======================================
 	function WeaponAlterations(unit, weapon, projectile)
-		--LOG("WeaponAlterations Start")
-		-- pre-compute flags
-		local BlueprintIntelNameToOgrids = {
-			CloakFieldRadius = 4,
-			OmniRadius = 4,
-			RadarRadius = 4,
-			RadarStealthFieldRadius = 4,
-			SonarRadius = 4,
-			SonarStealthFieldRadius = 4,
-			WaterVisionRadius = 4,
-			VisionRadius = 2,
-		}
+		local cats = unit.CategoriesHash
+		local isStructure = cats and cats.STRUCTURE or false
+		local isBomber = cats and cats.BOMBER or false
+		local isExperimental = cats and cats.EXPERIMENTAL or false
 
-		local isAir = false
-		local isStructure = false
-		local isBomber = false
-		local isExperimental = false
-		local isTech3 = false
-		local isTech2 = false
-		if unit.Categories then
-			for _, category in unit.Categories do
-				isStructure = isStructure or category == "STRUCTURE"
-				isAir = isAir or category == "AIR"
-				isBomber = isBomber or category == "BOMBER"
-				isTech2 = isTech2 or category == "TECH2"
-				isTech3 = isTech3 or category == "TECH3"
-				isExperimental = isExperimental or category == "EXPERIMENTAL"
-			end
-		end
-	
 		-- process weapon
 	
 		-- Death weapons of any kind
@@ -911,38 +973,8 @@ do
 			weapon.AlwaysRecheckTarget = false
 		end
 	
-		weapon.TargetCheckInterval = 0.1 * math.floor(10 * weapon.TargetCheckInterval)
-		weapon.TrackingRadius = 0.1 * math.floor(10 * weapon.TrackingRadius)
-		--LOG("WeaponAlterations End")
-
-		---------------------------------------------------------------------------
-		--#region Sanity check for intel values
-
-		-- Intel is visualised as a circle but it works in squares/blocks. You can
-		-- view the intel that a unit produces via a console command 'dbg Radar'.
-		--
-		-- It appears the engine divides the radius by the grid size and floors the
-		-- result. Therefore not all intel values and/or changes are actually
-		-- meaningful. With this code we check all intel values and point out those
-		-- that are not accurate.
-
-		if unit.Intel then
-			for nameIntel, radius in pairs(unit.Intel) do
-				local ogrids = BlueprintIntelNameToOgrids[nameIntel]
-				if ogrids then
-					local radiusOnGrid = math.floor(radius / ogrids) * ogrids
-					if radiusOnGrid ~= radius then
-						WARN(
-							string.format(
-								"Intel radius of %s (= %d) for %s does not match intel grid (%d ogrids), should be either %d or %d"
-								,
-								tostring(unit.BlueprintId), radius, nameIntel, ogrids, radiusOnGrid, radiusOnGrid + ogrids
-							)
-						)
-					end
-				end
-			end
-		end
+		weapon.TargetCheckInterval = 0.1 * MathFloor(10 * weapon.TargetCheckInterval)
+		weapon.TrackingRadius = 0.1 * MathFloor(10 * weapon.TrackingRadius)
 	end
 
 	--=======================================
@@ -952,12 +984,8 @@ do
 	--=======================================
 	function ReclaimAlterations(all_blueprints)
 		for id, bp in pairs(all_blueprints.Unit) do
-			local cats = {}
-
 			if bp.Categories then
-				for k, cat in pairs(bp.Categories) do
-					cats[cat] = true
-				end
+				local cats = bp.CategoriesHash
 
 				-- Rework This In the Future for Air, Naval, and Land
 				if cats.NAVAL then
@@ -1035,22 +1063,10 @@ do
 	--=======================================
 
 	function NotificationAlterations(all_blueprints)
-		--LOG("*AI DEBUG Adding Audio Cues for COMMANDERS - NUKES - FERRY ROUTES - EXTRACTORS")
-
-		local factions = { 'UEF', 'Aeon', 'Cybran', 'Aeon' }
-
 		for i, bp in pairs(all_blueprints.Unit) do
-			if bp.Categories then
-				local categories = {}
-
-				for j, category in pairs(bp.Categories) do
-					categories[category] = true
-				end
-
-				for j, faction in pairs(factions) do
-					if categories['TRANSPORTATION'] == true then
-						bp.Audio['FerryPointSetBy' .. faction] = nil
-					end
+			if bp.Categories and bp.CategoriesHash and bp.CategoriesHash.TRANSPORTATION and bp.Audio then
+				for _, faction in NOTIFICATION_FACTIONS do
+					bp.Audio['FerryPointSetBy' .. faction] = nil
 				end
 			end
 		end
@@ -1113,11 +1129,13 @@ do
 			'brb2303', -- Squall
 		};
 		for i, bp in pairs(unitPruningId) do
-			if all_blueprints.Unit[bp] then
-				local unit = all_blueprints.Unit[bp];
-				if unit then
-					unit.Categories = {}
-				end
+			local unit = all_blueprints.Unit[bp]
+			if unit then
+				unit.Categories = {}
+				unit.CategoriesHash = {}
+				unit.CategoriesCount = 0
+				unit.QCEHQFactoryType = nil
+				unit.QCEHQTechLevel = nil
 			end
 		end
 	end
