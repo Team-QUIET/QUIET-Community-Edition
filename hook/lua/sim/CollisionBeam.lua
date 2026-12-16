@@ -11,6 +11,7 @@
 -- CollisionBeam is the simulation (gameplay-relevant) portion of a beam. It wraps a special effect
 -- that may or may not exist depending on how the simulation is executing.
 
+do
 local DefaultDamage = import("/lua/sim/defaultdamage.lua")
 local ScenarioFramework = import("/lua/scenarioframework.lua")
 
@@ -18,21 +19,33 @@ local ScenarioFramework = import("/lua/scenarioframework.lua")
 local GetTerrainType = GetTerrainType
 local DefaultTerrainType = GetTerrainType(-1, -1)
 
---LOG( "COLLISIONBEAM METHODS = ",repr(moho.CollisionBeamEntity) )
+-- localize hot engine / Lua helpers (kept compact to stay well under LuaPlus 32-upvalue limit)
+local CreateBeamEmitter = CreateBeamEmitter
+local AttachBeamToEntity = AttachBeamToEntity
+local GetUnitsInRect = GetUnitsInRect
+local IsUnit = IsUnit
+local IsAlly = IsAlly
+local TableRandom = table.random
+local EntityGetPosition = moho.entity_methods.GetPosition
+local ALLBPS = __blueprints
+local CAT_MISSILE = categories.MISSILE
+local CAT_ALLUNITS = categories.ALLUNITS
+
+-- Cache parsed buff categories so DoUnitImpactBuffs does not allocate C++ categories on every beam tick.
+local ParsedCategoryCache = {}
+local function GetParsedCategory(str)
+    if not str or str == '' then
+        return false
+    end
+    local cat = ParsedCategoryCache[str]
+    if cat == nil then
+        cat = LOUDPARSE(str) or false
+        ParsedCategoryCache[str] = cat
+    end
+    return cat
+end
 
 ---@class CollisionBeam : moho.CollisionBeamEntity
----@field unit Unit
----@field Weapon Weapon
----@field Army Army
----@field DamageTable WeaponDamageTable
----@field BeamEffectsBag moho.IEffect[]
----@field TerrainEffectsBag moho.IEffect[]
----@field FxImpactWater FileName[]?
----@field FxImpactUnderWater FileName[]?
----@field FxImpactUnit FileName[]?
----@field FxImpactAirUnit FileName[]?
----@field FxImpactLand FileName[]?
----@field Trash TrashBag
 CollisionBeam = Class(moho.CollisionBeamEntity) {
 
     FxBeam = { },
@@ -61,15 +74,19 @@ CollisionBeam = Class(moho.CollisionBeamEntity) {
     OnCreate = function(self)
         self.LastTerrainType = nil
         self.BeamEffectsBag = {}
+        self.BeamEffectsBagCount = 0
         self.TerrainEffectsBag = {}
-        self.Army = self:GetArmy()
+        self.TerrainEffectsBagCount = 0
+        self.Army = GetArmy(self)
         self.Trash = TrashBag()
     end,
 
     ---@param self CollisionBeam
     OnDestroy = function(self)
+        self:DestroyBeamEffects()
+        self:DestroyTerrainEffects()
         if self.Trash then
-            self.Trash:Destroy()
+            TrashDestroy(self.Trash)
         end
     end,
 
@@ -89,27 +106,29 @@ CollisionBeam = Class(moho.CollisionBeamEntity) {
     ---@param unit Unit
     ---@param detectingArmy number
     OnOwningUnitDetected = function(unit, detectingArmy)
-        if unit.ignoreDetectionFrom[detectingArmy] then
+        if unit.ignoreDetectionFrom and unit.ignoreDetectionFrom[detectingArmy] then
             return
         end
 
-        unit.reallyDetectedBy[detectingArmy] = true
+        if unit.reallyDetectedBy then
+            unit.reallyDetectedBy[detectingArmy] = true
+        end
     end,
 
     ---@param self CollisionBeam
     ---@param weapon Weapon
     SetParentWeapon = function(self, weapon)
         self.Weapon = weapon
-        self.unit = weapon.unit
+        local unit = weapon.unit
+        self.unit = unit
 
-        -- The detected-by hook fires whenever a unit is detected (Not just for the first time) by a particular army.
-        -- We need to distinguish "real" detection from detection due to beam-origin-exposure. While performing beam
-        -- origin exposure, we ignore detection events. Once we get a non-beam-origin-exposure detection event, we stop
-        -- flushing the intel rect around the source of this beam when the beam is extinguished (thus preventing
-        -- buildings with beams from presents a persistent intel blip due to beam-origin-exposure).
-        self.unit:AddDetectedByHook(self.OnOwningUnitDetected)
-        self.unit.reallyDetectedBy = {}
-        self.unit.ignoreDetectionFrom = {}
+        -- Register detected-by hook once per owning unit (multi-beam units share the unit callbacks).
+        if unit and not unit.QCEBeamDetectedHookAdded then
+            unit.QCEBeamDetectedHookAdded = true
+            unit.reallyDetectedBy = {}
+            unit.ignoreDetectionFrom = {}
+            unit:AddDetectedByHook(self.OnOwningUnitDetected)
+        end
     end,
 
     ---@param self CollisionBeam
@@ -122,7 +141,7 @@ CollisionBeam = Class(moho.CollisionBeamEntity) {
 
         local dmgmod = 1
         if self.Weapon.DamageModifiers then
-            for k, v in self.Weapon.DamageModifiers do
+            for _, v in self.Weapon.DamageModifiers do
                 dmgmod = v * dmgmod
             end
         end
@@ -130,25 +149,25 @@ CollisionBeam = Class(moho.CollisionBeamEntity) {
 
         if instigator then
             local radius = damageData.DamageRadius or 0
-            if radius and radius > 0 then
+            if radius > 0 then
                 if not damageData.DoTTime or damageData.DoTTime <= 0 then
-                    DamageArea(instigator, self:GetPosition(1), radius, damage, damageData.DamageType or 'Normal', damageData.DamageFriendly or false)
+                    LOUDDAMAGEAREA(instigator, self:GetPosition(1), radius, damage, damageData.DamageType or 'Normal', damageData.DamageFriendly or false)
                     -- If a missile is impacted, damage it directly because projectile entities are not
                     -- affected by DamageArea
-                    if targetEntity and EntityCategoryContains(categories.MISSILE, targetEntity) then
-                        Damage(instigator, self:GetPosition(), targetEntity, damage, damageData.DamageType)
+                    if targetEntity and LOUDENTITY(CAT_MISSILE, targetEntity) then
+                        LOUDDAMAGE(instigator, self:GetPosition(), targetEntity, damage, damageData.DamageType)
                     end
                 else
                     ForkThread(DefaultDamage.AreaDoTThread, instigator, self:GetPosition(1), damageData.DoTPulses or 1, (damageData.DoTTime / (damageData.DoTPulses or 1)), radius, damage, damageData.DamageType, damageData.DamageFriendly)
                 end
             elseif targetEntity then
                 if not damageData.DoTTime or damageData.DoTTime <= 0 then
-                    Damage(instigator, self:GetPosition(), targetEntity, damage, damageData.DamageType)
+                    LOUDDAMAGE(instigator, self:GetPosition(), targetEntity, damage, damageData.DamageType)
                 else
                     ForkThread(DefaultDamage.UnitDoTThread, instigator, targetEntity, damageData.DoTPulses or 1, (damageData.DoTTime / (damageData.DoTPulses or 1)), damage, damageData.DamageType, damageData.DamageFriendly)
                 end
             else
-                DamageArea(instigator, self:GetPosition(1), 0.25, damage, damageData.DamageType, damageData.DamageFriendly)
+                LOUDDAMAGEAREA(instigator, self:GetPosition(1), 0.25, damage, damageData.DamageType, damageData.DamageFriendly)
             end
         else
             LOG('*ERROR: THERE IS NO INSTIGATOR FOR DAMAGE ON THIS COLLISIONBEAM = ', repr(damageData))
@@ -157,41 +176,57 @@ CollisionBeam = Class(moho.CollisionBeamEntity) {
 
     ---@param self CollisionBeam
     CreateBeamEffects = function(self)
-        for k, y in self.FxBeamStartPoint do
-            local fx = CreateAttachedEmitter(self, 0, self.Army, y):ScaleEmitter(self.FxBeamStartPointScale)
-            table.insert(self.BeamEffectsBag, fx)
-            self.Trash:Add(fx)
+        local bag = self.BeamEffectsBag
+        local count = self.BeamEffectsBagCount or 0
+        local army = self.Army
+
+        -- Emitters are destroyed in DestroyBeamEffects (and OnDestroy), so do not also leak them into self.Trash.
+        if self.FxBeamStartPoint then
+            local scale = self.FxBeamStartPointScale
+            for _, y in self.FxBeamStartPoint do
+                local fx = LOUDATTACHEMITTER(self, 0, army, y):ScaleEmitter(scale)
+                count = count + 1
+                bag[count] = fx
+            end
         end
-        for k, y in self.FxBeamEndPoint do
-            local fx = CreateAttachedEmitter(self, 1, self.Army, y):ScaleEmitter(self.FxBeamEndPointScale)
-            table.insert(self.BeamEffectsBag, fx)
-            self.Trash:Add(fx)
+        if self.FxBeamEndPoint then
+            local scale = self.FxBeamEndPointScale
+            for _, y in self.FxBeamEndPoint do
+                local fx = LOUDATTACHEMITTER(self, 1, army, y):ScaleEmitter(scale)
+                count = count + 1
+                bag[count] = fx
+            end
         end
-        if not table.empty(self.FxBeam) then
-            local fxBeam = CreateBeamEmitter(table.random(self.FxBeam), self.Army)
-            AttachBeamToEntity(fxBeam, self, 0, self.Army)
+        if self.FxBeam and self.FxBeam[1] then
+            local fxBeam = CreateBeamEmitter(TableRandom(self.FxBeam), army)
+            AttachBeamToEntity(fxBeam, self, 0, army)
 
             -- collide on start if it's a continuous beam (non-continuous beams don't need to detect collisions immediately)
             local weaponBlueprint = self.Weapon.bp
             local bCollideOnStart = weaponBlueprint.BeamLifetime <= 0
             self:SetBeamFx(fxBeam, bCollideOnStart)
 
-            table.insert(self.BeamEffectsBag, fxBeam)
-            self.Trash:Add(fxBeam)
+            count = count + 1
+            bag[count] = fxBeam
         else
             -- Special case: skip error for TargetPainter and similar fake weapons
-            if self.Weapon.bp.Label ~= 'TargetPainter' then
+            if self.Weapon and self.Weapon.bp and self.Weapon.bp.Label ~= 'TargetPainter' then
                 LOG('*ERROR: THERE IS NO BEAM EMITTER DEFINED FOR THIS COLLISION BEAM ', repr(self.FxBeam))
             end
         end
+        self.BeamEffectsBagCount = count
     end,
 
     ---@param self CollisionBeam
     DestroyBeamEffects = function(self)
-        for k, v in self.BeamEffectsBag do
-            v:Destroy()
+        local bag = self.BeamEffectsBag
+        if bag then
+            for k, v in bag do
+                v:Destroy()
+                bag[k] = nil
+            end
         end
-        self.BeamEffectsBag = {}
+        self.BeamEffectsBagCount = 0
     end,
 
     ---@param self CollisionBeam
@@ -199,13 +234,18 @@ CollisionBeam = Class(moho.CollisionBeamEntity) {
     ---@param EffectTable FileName[]?
     ---@param EffectScale number?
     CreateImpactEffects = function(self, army, EffectTable, EffectScale)
-        local emit = nil
-        EffectTable = EffectTable or {}
-        EffectScale = EffectScale or 1
-        for k, v in EffectTable do
-            emit = CreateEmitterAtBone(self,1,army,v)
-            if emit and EffectScale ~= 1 then
-                emit:ScaleEmitter(EffectScale)
+        if not EffectTable or not EffectTable[1] then return end
+        local scale = EffectScale or 1
+        if scale ~= 1 then
+            for _, v in EffectTable do
+                local emit = LOUDEMITATBONE(self, 1, army, v)
+                if emit then
+                    emit:ScaleEmitter(scale)
+                end
+            end
+        else
+            for _, v in EffectTable do
+                LOUDEMITATBONE(self, 1, army, v)
             end
         end
     end,
@@ -215,40 +255,52 @@ CollisionBeam = Class(moho.CollisionBeamEntity) {
     ---@param EffectTable FileName[]
     ---@param EffectScale number
     CreateTerrainEffects = function(self, army, EffectTable, EffectScale)
-        local emit = nil
-        for k, v in EffectTable do
-            emit = CreateAttachedEmitter(self,1,army,v)
-            table.insert(self.TerrainEffectsBag, emit)
-            if emit and EffectScale ~= 1 then
-                emit:ScaleEmitter(EffectScale)
+        if not EffectTable or not EffectTable[1] then return end
+        local bag = self.TerrainEffectsBag
+        local count = self.TerrainEffectsBagCount or 0
+        local scale = EffectScale or 1
+        for _, v in EffectTable do
+            local emit = LOUDATTACHEMITTER(self, 1, army, v)
+            if emit then
+                if scale ~= 1 then
+                    emit:ScaleEmitter(scale)
+                end
+                count = count + 1
+                bag[count] = emit
             end
         end
+        self.TerrainEffectsBagCount = count
     end,
 
     ---@param self CollisionBeam
     DestroyTerrainEffects = function(self)
-        for k, v in self.TerrainEffectsBag do
-            v:Destroy()
+        local bag = self.TerrainEffectsBag
+        if bag then
+            for k, v in bag do
+                v:Destroy()
+                bag[k] = nil
+            end
         end
-        self.TerrainEffectsBag = {}
+        self.TerrainEffectsBagCount = 0
     end,
 
     ---@param self CollisionBeam
     ---@param TargetType ImpactType
     UpdateTerrainCollisionEffects = function(self, TargetType)
-        local pos = self:GetPosition(1)
-        local TerrainType = nil
+        local TerrainType
         local TerrainImpactType = self.TerrainImpactType
 
         if TerrainImpactType ~= 'Default' then
-            TerrainType = GetTerrainType(pos.x,pos.z)
+            local pos = self:GetPosition(1)
+            TerrainType = GetTerrainType(pos[1], pos[3])
         else
             TerrainType = DefaultTerrainType
         end
 
-        local TerrainEffects = TerrainType.FXImpact[TargetType][TerrainImpactType]
-                            or DefaultTerrainType.FXImpact[TargetType][TerrainImpactType]
-                            or nil
+        local fxByType = TerrainType.FXImpact[TargetType]
+        local TerrainEffects = (fxByType and fxByType[TerrainImpactType])
+            or (DefaultTerrainType.FXImpact[TargetType] and DefaultTerrainType.FXImpact[TargetType][TerrainImpactType])
+            or nil
 
         if TerrainEffects and (self.LastTerrainType ~= TerrainType) then
             self:DestroyTerrainEffects()
@@ -262,11 +314,13 @@ CollisionBeam = Class(moho.CollisionBeamEntity) {
     ---@param target Unit
     ShowBeamSource = function(self, target)
         -- Only show beam source if we haven't already shown it
-        if not self.exposingShooter then
-            self.unit.ignoreDetectionFrom[target.Army] = true
-            self.needIntelClear = not self.unit.reallyDetectedBy[target.Army]
+        if not self.exposingShooter and target then
+            local targetArmy = target.Army or GetArmy(target)
+            self.unit.ignoreDetectionFrom[targetArmy] = true
+            self.needIntelClear = not self.unit.reallyDetectedBy[targetArmy]
+            self.exposingToArmy = targetArmy
             self.exposingShooter = true
-            self:InitIntel(target.Army, 'Vision', 2)
+            self:InitIntel(targetArmy, 'Vision', 2)
             self:EnableIntel('Vision')
         end
     end,
@@ -275,71 +329,67 @@ CollisionBeam = Class(moho.CollisionBeamEntity) {
     HideBeamSource = function(self)
         -- Only hide beam source if we were actually showing it
         if self.exposingShooter then
-            self.unit.ignoreDetectionFrom = {}
+            local exposingToArmy = self.exposingToArmy
+            if self.unit and self.unit.ignoreDetectionFrom and exposingToArmy then
+                self.unit.ignoreDetectionFrom[exposingToArmy] = nil
+            end
             self:DisableIntel('Vision')
 
             if self.needIntelClear then
-                -- Get cached values
                 local unitPos = self:GetPosition()
-                local visionRadius = self.unit:GetBlueprint().Intel.VisionRadius
-                
-                -- Use GetUnitsInRect for initial broad phase check
-                local x1 = unitPos[1] - visionRadius
-                local z1 = unitPos[3] - visionRadius
-                local x2 = unitPos[1] + visionRadius
-                local z2 = unitPos[3] + visionRadius
-                local unitsInRect = GetUnitsInRect(x1, z1, x2, z2)
-                
-                -- Only do detailed check if we found units in the rectangle
-                if unitsInRect then
-                    local shouldClear = true
-                    local targetArmy = self.unit:GetArmy()
-                    
-                    -- Use local variables for frequently accessed values
-                    local vx, vy, vz = unitPos[1], unitPos[2], unitPos[3]
-                    local radiusSquared = visionRadius * visionRadius
-                    
-                    for _, unit in unitsInRect do
-                        if not unit.Dead and unit:GetArmy() == targetArmy then
-                            -- Fast distance check using squared distance
-                            local uPos = unit:GetPosition()
-                            local dx = uPos[1] - vx
-                            local dy = uPos[2] - vy
-                            local dz = uPos[3] - vz
-                            if (dx*dx + dy*dy + dz*dz) <= radiusSquared then
-                                shouldClear = false
-                                break
+                local ownerUnit = self.unit
+                local ownerBp = ownerUnit and ((ownerUnit.BlueprintID and ALLBPS[ownerUnit.BlueprintID]) or ownerUnit:GetBlueprint())
+                local searchRadius = (ownerBp and ownerBp.Intel and ownerBp.Intel.VisionRadius) or 20
+
+                local vx, vy, vz = unitPos[1], unitPos[2], unitPos[3]
+                local unitsInRect = GetUnitsInRect(vx - searchRadius, vz - searchRadius, vx + searchRadius, vz + searchRadius)
+                local shouldClear = true
+
+                if unitsInRect and exposingToArmy then
+                    -- Check whether any unit allied to the exposed target army has real vision of the beam origin.
+                    for _, u in unitsInRect do
+                        if not u.Dead and u ~= ownerUnit then
+                            local uArmy = u.Army or GetArmy(u)
+                            if uArmy == exposingToArmy or IsAlly(uArmy, exposingToArmy) then
+                                local uBp = (u.BlueprintID and ALLBPS[u.BlueprintID]) or u:GetBlueprint()
+                                local uVision = (uBp and uBp.Intel and uBp.Intel.VisionRadius) or 0
+                                if uVision > 0 then
+                                    local uPos = EntityGetPosition(u)
+                                    local dx = uPos[1] - vx
+                                    local dz = uPos[3] - vz
+                                    if (dx * dx + dz * dz) <= (uVision * uVision) then
+                                        shouldClear = false
+                                        break
+                                    end
+                                end
                             end
                         end
                     end
-                    
-                    if shouldClear then
-                        ScenarioFramework.ClearIntel(unitPos, 2)
-                    end
-                else
-                    -- No units in rectangle, safe to clear intel
+                end
+
+                if shouldClear then
                     ScenarioFramework.ClearIntel(unitPos, 2)
                 end
-                
+
                 self.needIntelClear = nil
             end
-            
+
+            self.exposingToArmy = nil
             self.exposingShooter = nil
         end
     end,
 
-    --- Called by the engine while the beam is active every `CollisionCheckInterval + 1` ticks 
+    --- Called by the engine while the beam is active every `CollisionCheckInterval + 1` ticks
     --- or when `SetBeamFx(beamEmitter, checkCollision)` is called with `checkCollision = true`.
-    --- Expect Impacts with non-physical things like 'Air' (hitting nothing) and 'Underwater' (hitting nothing underwater).
     ---@param self CollisionBeam
     ---@param impactType ImpactType
     ---@param targetEntity Unit | Projectile | Prop | nil
     OnImpact = function(self, impactType, targetEntity)
+        local launcher = GetLauncher(self)
         if impactType == 'Unit' or impactType == 'UnitAir' or impactType == 'UnitUnderwater' then
-            if not self:GetLauncher() then
+            if not launcher then
                 return
             end
-
             self:ShowBeamSource(targetEntity --[[@as Unit]])
         else
             self:HideBeamSource()
@@ -352,46 +402,51 @@ CollisionBeam = Class(moho.CollisionBeamEntity) {
         local damageData = self.DamageTable
 
         -- Buffs (Stun, etc)
-        if targetEntity and IsUnit(targetEntity) then
+        if damageData.Buffs and targetEntity and IsUnit(targetEntity) then
             self:DoUnitImpactBuffs(targetEntity --[[@as Unit]])
         end
 
         -- Do Damage
-        self:DoDamage(self:GetLauncher(), damageData, targetEntity)
+        self:DoDamage(launcher, damageData, targetEntity)
 
-        local ImpactEffects = {}
-        local ImpactEffectScale = 1
+        -- Suppress visual impact/terrain effects when sim speed drops low
+        if Sync.SimData.SimSpeed > -1 then
+            local ImpactEffects = false
+            local ImpactEffectScale = 1
 
-        if impactType == 'Water' then
-            ImpactEffects = self.FxImpactWater
-            ImpactEffectScale = self.FxWaterHitScale
-        elseif impactType == 'Underwater' or impactType == 'UnitUnderwater' then
-            ImpactEffects = self.FxImpactUnderWater
-            ImpactEffectScale = self.FxUnderWaterHitScale
-        elseif impactType == 'Unit' then
-            ImpactEffects = self.FxImpactUnit
-            ImpactEffectScale = self.FxUnitHitScale
-        elseif impactType == 'UnitAir' then
-            ImpactEffects = self.FxImpactAirUnit
-            ImpactEffectScale = self.FxAirUnitHitScale
-        elseif impactType == 'Terrain' then
-            ImpactEffects = self.FxImpactLand
-            ImpactEffectScale = self.FxLandHitScale
-        elseif impactType == 'Air' or impactType == 'Projectile' then
-            ImpactEffects = self.FxImpactNone
-            ImpactEffectScale = self.FxNoneHitScale
-        elseif impactType == 'Prop' then
-            ImpactEffects = self.FxImpactProp
-            ImpactEffectScale = self.FxPropHitScale
-        elseif impactType == 'Shield' then
-            ImpactEffects = self.FxImpactShield
-            ImpactEffectScale = self.FxShieldHitScale
-        else
-            LOG('*ERROR: CollisionBeam:OnImpact(): UNKNOWN TARGET TYPE ', repr(impactType))
+            if impactType == 'Unit' then
+                ImpactEffects = self.FxImpactUnit
+                ImpactEffectScale = self.FxUnitHitScale
+            elseif impactType == 'Terrain' then
+                ImpactEffects = self.FxImpactLand
+                ImpactEffectScale = self.FxLandHitScale
+            elseif impactType == 'Shield' then
+                ImpactEffects = self.FxImpactShield
+                ImpactEffectScale = self.FxShieldHitScale
+            elseif impactType == 'UnitAir' then
+                ImpactEffects = self.FxImpactAirUnit
+                ImpactEffectScale = self.FxAirUnitHitScale
+            elseif impactType == 'Water' then
+                ImpactEffects = self.FxImpactWater
+                ImpactEffectScale = self.FxWaterHitScale
+            elseif impactType == 'Underwater' or impactType == 'UnitUnderwater' then
+                ImpactEffects = self.FxImpactUnderWater
+                ImpactEffectScale = self.FxUnderWaterHitScale
+            elseif impactType == 'Air' or impactType == 'Projectile' then
+                ImpactEffects = self.FxImpactNone
+                ImpactEffectScale = self.FxNoneHitScale
+            elseif impactType == 'Prop' then
+                ImpactEffects = self.FxImpactProp
+                ImpactEffectScale = self.FxPropHitScale
+            else
+                LOG('*ERROR: CollisionBeam:OnImpact(): UNKNOWN TARGET TYPE ', repr(impactType))
+            end
+
+            if ImpactEffects then
+                self:CreateImpactEffects(self.Army, ImpactEffects, ImpactEffectScale)
+            end
+            self:UpdateTerrainCollisionEffects(impactType)
         end
-
-        self:CreateImpactEffects(self.Army, ImpactEffects, ImpactEffectScale)
-        self:UpdateTerrainCollisionEffects(impactType)
     end,
 
     ---@param self CollisionBeam
@@ -403,7 +458,7 @@ CollisionBeam = Class(moho.CollisionBeamEntity) {
     --- Creates a new `WeaponDamageTable` in `self.DamageTable` using the weapon blueprint
     ---@param self CollisionBeam
     SetDamageTable = function(self)
-        local bp = self.Weapon:GetBlueprint()
+        local bp = self.Weapon.bp or self.Weapon:GetBlueprint()
         local collideFriendly = bp.CollideFriendly
         self.DamageTable = {
             DamageRadius = bp.DamageRadius,
@@ -425,11 +480,15 @@ CollisionBeam = Class(moho.CollisionBeamEntity) {
     DoUnitImpactBuffs = function(self, target)
         local data = self.DamageTable
         if data.Buffs then
-            for k, v in data.Buffs do
-                if v.Add.OnImpact == true and not EntityCategoryContains((ParseEntityCategory(v.TargetDisallow) or ''), target)
-                    and EntityCategoryContains((ParseEntityCategory(v.TargetAllow) or categories.ALLUNITS), target) then
-
-                    target:AddBuff(v)
+            for _, v in data.Buffs do
+                if v.Add and v.Add.OnImpact == true then
+                    local disallow = GetParsedCategory(v.TargetDisallow)
+                    if not (disallow and LOUDENTITY(disallow, target)) then
+                        local allow = GetParsedCategory(v.TargetAllow) or CAT_ALLUNITS
+                        if LOUDENTITY(allow, target) then
+                            target:AddBuff(v)
+                        end
+                    end
                 end
             end
         end
@@ -442,10 +501,11 @@ CollisionBeam = Class(moho.CollisionBeamEntity) {
     ForkThread = function(self, fn, ...)
         if fn then
             local thread = ForkThread(fn, self, unpack(arg))
-            self.Trash:Add(thread)
+            TrashAdd(self.Trash, thread)
             return thread
         else
             return nil
         end
     end,
 }
+end

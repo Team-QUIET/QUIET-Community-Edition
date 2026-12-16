@@ -310,7 +310,7 @@ DefaultProjectileWeapon = ClassWeapon(DefaultWeapons_QUIET) {
             self:PlaySound(self.CachedChargeStartSound)
         end
         local animationCharge = bp.AnimationCharge
-        if animationCharge and self.Animator then
+        if animationCharge and not self.Animator then
             local animator = CreateAnimator(unit)
             self.Animator = animator
             animator:PlayAnim(animationCharge):SetRate(bp.AnimationChargeRate or 1)
@@ -389,7 +389,8 @@ DefaultProjectileWeapon = ClassWeapon(DefaultWeapons_QUIET) {
     -- There is no target, and all rack salvos are complete
     PlayFxWeaponPackSequence = function(self)
         local bp = self.bp
-        local close = self.unit.bp.Audio.Close
+        local unitBP = (self.unit.BlueprintID and __blueprints[self.unit.BlueprintID]) or self.unit:GetBlueprint()
+        local close = unitBP and unitBP.Audio and unitBP.Audio.Close
         if close then
             self:PlaySound(close)
         end
@@ -405,58 +406,77 @@ DefaultProjectileWeapon = ClassWeapon(DefaultWeapons_QUIET) {
         self.WeaponPackState = 'Packed'
     end,
 
-    -- Create the visual side of rack recoil
+    -- Create or reuse cached visual recoil sliders per bone (added to unit.Trash once, zero per-shot leaks).
     PlayRackRecoil = function(self, rackList)
         local bp = self.bp
-        local CreateSlider = CreateSlider
-        local LOUDINSERT = LOUDINSERT
-        local SetPrecedence = SetPrecedence
-        local TrashAdd = TrashAdd
-
         local unit = self.unit
         local RackRecoilDistance = bp.RackRecoilDistance
         local returnSpeed = self.RackRecoilReturnSpeed
         local unitTrash = unit.Trash
 
-        local tmpSldr
-
-        for _, v in rackList do
-
-            tmpSldr = CreateSlider( unit, v.RackBone)
-
-            LOUDINSERT( self.RecoilManipulators, tmpSldr)
-
-            SetPrecedence( tmpSldr, 11 )
-            SetGoal( tmpSldr, 0, 0, RackRecoilDistance )
-            SetSpeed( tmpSldr, -returnSpeed )
-
-            TrashAdd( unitTrash, tmpSldr )
-
-            if v.TelescopeBone then
-
-                tmpSldr = CreateSlider( unit, v.TelescopeBone)
-
-                LOUDINSERT( self.RecoilManipulators, tmpSldr)
-
-                SetPrecedence( tmpSldr, 11 )
-                SetGoal( tmpSldr, 0, 0, v.TelescopeRecoilDistance or RackRecoilDistance)
-                SetSpeed( tmpSldr, -1)
-
-                TrashAdd( unitTrash, tmpSldr )
-            end
-
+        local cached = self.QCECachedRecoilSliders
+        local cachedSet = self.QCECachedRecoilSliderSet
+        if not cached then
+            cached = {}
+            cachedSet = {}
+            self.QCECachedRecoilSliders = cached
+            self.QCECachedRecoilSliderSet = cachedSet
+        end
+        local active = self.RecoilManipulators
+        if not active then
+            active = {}
+            self.RecoilManipulators = active
         end
 
-        self:ForkThread( self.PlayRackRecoilReturn, rackList)
+        for _, v in rackList do
+            local rackBone = v.RackBone
+            if rackBone then
+                local tmpSldr = cached[rackBone]
+                if not tmpSldr then
+                    tmpSldr = CreateSlider(unit, rackBone)
+                    SetPrecedence(tmpSldr, 11)
+                    TrashAdd(unitTrash, tmpSldr)
+                    cached[rackBone] = tmpSldr
+                    cachedSet[tmpSldr] = true
+                end
+                SetGoal(tmpSldr, 0, 0, RackRecoilDistance)
+                SetSpeed(tmpSldr, -returnSpeed)
+                LOUDINSERT(active, tmpSldr)
+            end
+
+            local telescopeBone = v.TelescopeBone
+            if telescopeBone then
+                local tmpSldr = cached[telescopeBone]
+                if not tmpSldr then
+                    tmpSldr = CreateSlider(unit, telescopeBone)
+                    SetPrecedence(tmpSldr, 11)
+                    TrashAdd(unitTrash, tmpSldr)
+                    cached[telescopeBone] = tmpSldr
+                    cachedSet[tmpSldr] = true
+                end
+                SetGoal(tmpSldr, 0, 0, v.TelescopeRecoilDistance or RackRecoilDistance)
+                SetSpeed(tmpSldr, -1)
+                LOUDINSERT(active, tmpSldr)
+            end
+        end
+
+        if self.RecoilReturnThread then
+            KillThread(self.RecoilReturnThread)
+        end
+        self.RecoilReturnThread = ForkThread(self.PlayRackRecoilReturn, self, rackList)
     end,
 
     -- The opposite function to PlayRackRecoil, returns the rack to default position
     PlayRackRecoilReturn = function(self, rackList)
         WaitTicks(1)
+        self.RecoilReturnThread = nil
+        if self.Dead or self:BeenDestroyed() or not self.RecoilManipulators then
+            return
+        end
         local speed = self.RackRecoilReturnSpeed
         for _, recManip in self.RecoilManipulators do
-            recManip:SetGoal(0, 0, 0)
-            recManip:SetSpeed(speed)
+            SetGoal(recManip, 0, 0, 0)
+            SetSpeed(recManip, speed)
         end
     end,
 
@@ -466,27 +486,40 @@ DefaultProjectileWeapon = ClassWeapon(DefaultWeapons_QUIET) {
         if manips then
             for _, manip in manips do
                 WaitFor(manip)
-
             end
             self:DestroyRecoilManips()
         end
         local animator = self.Animator
         if animator then
             WaitFor(animator)
-
             animator:Destroy()
             self.Animator = nil
         end
     end,
 
-    -- Destroy the sliders which cause weapon visual recoil
+    -- Reset active recoil list; keep QCE cached sliders alive for reuse (destroyed via unit.Trash on unit death)
     DestroyRecoilManips = function(self)
-
-        for _, v in self.RecoilManipulators do
-            v:Destroy()
+        local manips = self.RecoilManipulators
+        if not manips then
+            return
         end
-
-        self.RecoilManipulators = {}
+        local cachedSet = self.QCECachedRecoilSliderSet
+        if cachedSet then
+            for k, v in manips do
+                if cachedSet[v] then
+                    SetGoal(v, 0, 0, 0)
+                    SetSpeed(v, -1)
+                else
+                    v:Destroy()
+                end
+                manips[k] = nil
+            end
+        else
+            for k, v in manips do
+                v:Destroy()
+                manips[k] = nil
+            end
+        end
     end,
 
     -- Should be called whenever a target is lost
@@ -516,6 +549,26 @@ DefaultProjectileWeapon = ClassWeapon(DefaultWeapons_QUIET) {
     end,
 
     OnDestroy = function(self)
+        if self.RecoilReturnThread then
+            KillThread(self.RecoilReturnThread)
+            self.RecoilReturnThread = nil
+        end
+        if self.RenderClockThreadHandle then
+            KillThread(self.RenderClockThreadHandle)
+            self.RenderClockThreadHandle = nil
+        end
+        if self.DisableWhileReloadingThreadHandle then
+            KillThread(self.DisableWhileReloadingThreadHandle)
+            self.DisableWhileReloadingThreadHandle = nil
+        end
+        if self.WaitUntilCanOCThreadHandle then
+            KillThread(self.WaitUntilCanOCThreadHandle)
+            self.WaitUntilCanOCThreadHandle = nil
+        end
+        if self.Animator then
+            self.Animator:Destroy()
+            self.Animator = nil
+        end
         WeaponOnDestroy(self)
         LOUDSTATE(self, self.DeadState)
         self.Dead = true
@@ -612,13 +665,11 @@ DefaultProjectileWeapon = ClassWeapon(DefaultWeapons_QUIET) {
             local unit = self.unit
             local bp = self.bp
 
-            local unit = self.unit
-
             if unit then
                 unit:OnGotTarget(self)
             end
 
-            if not bp.WeaponUnpackLockMotion or (bp.WeaponUnpackLocksMotion and not self.unit:IsUnitState('Moving')) then
+            if not bp.WeaponUnpackLocksMotion or (bp.WeaponUnpackLocksMotion and not unit:IsUnitState('Moving')) then
                 if bp.CountedProjectile and not self:CanFire() then
                     return
                 end
@@ -716,8 +767,11 @@ DefaultProjectileWeapon = ClassWeapon(DefaultWeapons_QUIET) {
                 -- prevent firing the weapon through `OnFire`
                 self.WeaponCanFire = false
             
-                while unit:GetFireState() == 1 do
-                    WaitTicks(1)
+                while not self.Dead and not unit.Dead and unit:GetFireState() == 1 do
+                    WaitTicks(5)
+                end
+                if self.Dead or unit.Dead then
+                    return
                 end
 
                 -- now we're good and ready to fire as we see fit
@@ -775,12 +829,14 @@ DefaultProjectileWeapon = ClassWeapon(DefaultWeapons_QUIET) {
             local totalTime = clockTime
             local totalTimeReciprocal = 1 / totalTime  -- Pre-calculate reciprocal for performance
             while clockTime >= 0 and
+                not self.Dead and
                 not self:BeenDestroyed() and
                 not unit.Dead do
-                unit:SetWorkProgress(1 - clockTime * totalTimeReciprocal)
+                SetWorkProgress(unit, 1 - clockTime * totalTimeReciprocal)
                 clockTime = clockTime - 1
-                WaitSeconds(0.1)
+                WaitTicks(2)
             end
+            self.RenderClockThreadHandle = nil
         end,
 
         DisabledWhileReloadingThread = function(self, rateOfFire)
@@ -807,6 +863,7 @@ DefaultProjectileWeapon = ClassWeapon(DefaultWeapons_QUIET) {
                 self:SetEnabled(true)
                 --LOG("DisabledWhileReloadingThread: enabling")
             end
+            self.DisableWhileReloadingThreadHandle = nil
         end,
 
         Main = function(self)
@@ -839,10 +896,12 @@ DefaultProjectileWeapon = ClassWeapon(DefaultWeapons_QUIET) {
             end
 
             -- this used to be placed AFTER the firing events
-            if not self:BeenDestroyed() and
-                not unit.Dead then
+            if not self:BeenDestroyed() and not unit.Dead then
                 if self.CachedRenderFireClock and bp.RateOfFire > 0 then
-                    self:ForkThread(self.RenderClockThread, 1 / bp.RateOfFire)
+                    if self.RenderClockThreadHandle then
+                        KillThread(self.RenderClockThreadHandle)
+                    end
+                    self.RenderClockThreadHandle = ForkThread(self.RenderClockThread, self, 1 / bp.RateOfFire)
                 end
             end
 
@@ -869,10 +928,11 @@ DefaultProjectileWeapon = ClassWeapon(DefaultWeapons_QUIET) {
                     local targetPos = self:GetCurrentTargetPos()
                     local distance = VDist2(weaponPos[1], weaponPos[3], targetPos[1], targetPos[3])
 
-                    -- This formula was obtained empirically and somehow it works :)
-                    local randomness = 12 * self.CachedFixedSpreadRadius / distance
-
-                    self:SetFiringRandomness(randomness)
+                    if distance > 0 then
+                        -- This formula was obtained empirically and somehow it works :)
+                        local randomness = 12 * self.CachedFixedSpreadRadius / distance
+                        self:SetFiringRandomness(randomness)
+                    end
                 end
 
 				-- fire all the muzzles --
@@ -980,9 +1040,12 @@ DefaultProjectileWeapon = ClassWeapon(DefaultWeapons_QUIET) {
 
             self.HaltFireOrdered = false
 
-            local rof = self:GetWeaponRoF()
             if bp.DisableWhileReloading then
-                unit.Trash:Add(ForkThread(self.DisabledWhileReloadingThread, self, 1 / rof))
+                local rof = self:GetWeaponRoF()
+                if self.DisableWhileReloadingThreadHandle then
+                    KillThread(self.DisableWhileReloadingThreadHandle)
+                end
+                self.DisableWhileReloadingThreadHandle = ForkThread(self.DisabledWhileReloadingThread, self, 1 / rof)
             end
 
             -- State transition logic
@@ -1240,6 +1303,7 @@ BareBonesWeapon = ClassWeapon(BareBonesWeapon_QUIET) {
     },
 
     OnFire = function(self)
+        local projectilebp = self.bp and self.bp.ProjectileId
         local myProjectile = CreateProjectile( self.unit, projectilebp, 0, 0, 0, nil, nil, nil):SetCollision(false)
         
         if self.Data then
@@ -1317,10 +1381,6 @@ OverchargeWeapon = ClassWeapon(DefaultProjectileWeapon) {
         end
     end,
 
-    IsEnabled = function(self)
-        return self.enabled
-    end,
-
     OnEnableWeapon = function(self)
         if self:BeenDestroyed() then return end
         DefaultProjectileWeapon.OnEnableWeapon(self)
@@ -1376,17 +1436,18 @@ OverchargeWeapon = ClassWeapon(DefaultProjectileWeapon) {
         OnGotTarget = function(self)
             if self:CanOvercharge() then
                 DefaultProjectileWeapon.IdleState.OnGotTarget(self)
-            else
-                ForkThread(self.WaitUntilCanOCThread, self)
+            elseif not self.WaitUntilCanOCThreadHandle then
+                self.WaitUntilCanOCThreadHandle = ForkThread(self.WaitUntilCanOCThread, self)
             end
         end,
 
         WaitUntilCanOCThread = function(self)
-            while self.enabled and not self:CanOvercharge() do
-                WaitSeconds(0.1)
+            local unit = self.unit
+            while self.enabled and not self.Dead and not self:BeenDestroyed() and not unit.Dead and not self:CanOvercharge() do
+                WaitTicks(2)
             end
-
-            if self.enabled then
+            self.WaitUntilCanOCThreadHandle = nil
+            if self.enabled and not self.Dead and not self:BeenDestroyed() and not unit.Dead then
                 self:OnGotTarget()
             end
         end,
@@ -1460,9 +1521,16 @@ DefaultBeamWeapon = ClassWeapon(DefaultProjectileWeapon) {
     end,
 
     OnDestroy = function(self)
+        if self.DisableBeamThreadInstance then
+            KillThread(self.DisableBeamThreadInstance)
+            self.DisableBeamThreadInstance = nil
+        end
+        self:StopContinuousBeamDrain()
         DefaultProjectileWeapon.OnDestroy(self)
-        for k, info in self.Beams do
-            info.Beam:Destroy()
+        if self.Beams then
+            for _, info in self.Beams do
+                info.Beam:Destroy()
+            end
         end
     end,
 
@@ -1509,15 +1577,9 @@ DefaultBeamWeapon = ClassWeapon(DefaultProjectileWeapon) {
         -- enable the beam
         beam:Enable()
 
-        -- non-continuous beams that just end
+        -- non-continuous beams that just end (use raw ForkThread to avoid leaking dead threads into self.Trash)
         if bp.BeamLifetime > 0 then
-            self:ForkThread(self.BeamLifetimeThread, beam, bp.BeamLifetime or 1)
-        end
-
-        -- continuous beams
-        if bp.BeamLifetime == 0 then
-            ---@diagnostic disable-next-line: deprecated
-            self.HoldFireThread = self:ForkThread(self.WatchForHoldFire, beam)
+            ForkThread(self.BeamLifetimeThread, self, beam, bp.BeamLifetime or 1)
         end
 
         -- manage audio of the beam using cached references
@@ -1549,7 +1611,8 @@ DefaultBeamWeapon = ClassWeapon(DefaultProjectileWeapon) {
         if blueprint.BeamLifetime == 0 then
             local disableBeamThread = self.DisableBeamThreadInstance
             if disableBeamThread then
-                disableBeamThread:Destroy()
+                KillThread(disableBeamThread)
+                self.DisableBeamThreadInstance = nil
             end
         end
     end,
@@ -1558,19 +1621,23 @@ DefaultBeamWeapon = ClassWeapon(DefaultProjectileWeapon) {
     OnLostTarget = function(self)
         DefaultProjectileWeapon.OnLostTarget(self)
         if self.bp.BeamLifetime == 0 then
-            local thread = ForkThread(self.DisableBeamThread, self)
-            self.Trash:Add(thread)
-            self.DisableBeamThreadInstance = thread
+            if self.DisableBeamThreadInstance then
+                KillThread(self.DisableBeamThreadInstance)
+            end
+            self.DisableBeamThreadInstance = ForkThread(self.DisableBeamThread, self)
         end
     end,
 
     ---@param self DefaultBeamWeapon
     DisableBeamThread = function(self)
         WaitTicks(11)
+        self.DisableBeamThreadInstance = nil
+        if self.Dead or self:BeenDestroyed() then
+            return
+        end
         for _, info in self.Beams do
             self:PlayFxBeamEnd(info.Beam)
         end
-        self.DisableBeamThreadInstance = nil
     end,
 
     -- Force the beam to last the proper amount of time
@@ -1580,6 +1647,9 @@ DefaultBeamWeapon = ClassWeapon(DefaultProjectileWeapon) {
     BeamLifetimeThread = function(self, beam, lifeTime)
         WaitSeconds(lifeTime)
         WaitTicks(1)
+        if self.Dead or self:BeenDestroyed() then
+            return
+        end
         self:PlayFxBeamEnd(beam)
     end,
 
@@ -1644,7 +1714,7 @@ DefaultBeamWeapon = ClassWeapon(DefaultProjectileWeapon) {
         if self.ContinuousDrainThread then
             KillThread(self.ContinuousDrainThread)
         end
-        self.ContinuousDrainThread = self:ForkThread(self.ContinuousBeamDrainThread, self)
+        self.ContinuousDrainThread = ForkThread(self.ContinuousBeamDrainThread, self)
     end,
 
     ---@param self DefaultBeamWeapon
@@ -1652,18 +1722,21 @@ DefaultBeamWeapon = ClassWeapon(DefaultProjectileWeapon) {
         local bp = self.bp
         local nrgDrainPerSecond = self:GetWeaponEnergyDrain(bp)
         local aiBrain = self.Brain
-        while self.BeamStarted do
-            local drain = nrgDrainPerSecond / 10  -- Drain per tick (10 ticks per second)
-            if aiBrain:GetEconomyStored('ENERGY') < drain then
-                -- Energy depleted, properly reset weapon state
-                self:OnHaltFire()  -- Stop any ongoing fire
-                ChangeState(self, self.IdleState)  -- Return to idle state
+        local unit = self.unit
+        local drain = nrgDrainPerSecond * 0.1  -- Drain per tick (10 ticks per second)
+        while self.BeamStarted and not self.Dead and not self:BeenDestroyed() and not unit.Dead do
+            if GetEconomyStored(aiBrain, 'ENERGY') < drain then
+                -- Clear handle before OnHaltFire so StopContinuousBeamDrain does not kill this thread before ChangeState runs.
+                self.ContinuousDrainThread = nil
+                self:OnHaltFire()
+                LOUDSTATE(self, self.IdleState)
                 return
             else
                 aiBrain:TakeResource('ENERGY', drain)
             end
             WaitTicks(1)
         end
+        self.ContinuousDrainThread = nil
     end,
 
     ---@param self DefaultBeamWeapon
@@ -1689,7 +1762,9 @@ DefaultBeamWeapon = ClassWeapon(DefaultProjectileWeapon) {
         Main = function(self)
             DefaultProjectileWeapon.IdleState.Main(self)
             self:PlayFxBeamEnd()
-            self:ForkThread(self.ContinuousBeamFlagThread)
+            if self.ContBeamOn then
+                ForkThread(self.ContinuousBeamFlagThread, self)
+            end
         end,
     },
 
@@ -1709,7 +1784,9 @@ DefaultBeamWeapon = ClassWeapon(DefaultProjectileWeapon) {
     ---@param self DefaultBeamWeapon
     ContinuousBeamFlagThread = function(self)
         WaitTicks(1)
-        self.ContBeamOn = false
+        if not self.Dead and not self:BeenDestroyed() then
+            self.ContBeamOn = false
+        end
     end,
 
     RackSalvoFireReadyState = State(DefaultProjectileWeapon.RackSalvoFireReadyState) {

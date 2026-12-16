@@ -29,6 +29,29 @@ local OverchargeShared = import("/mods/QUIET-Community-Edition/lua/shared/overch
 
 local OCProjectiles = {}
 
+local CAT_MOBILE_NO_CMD = categories.MOBILE - categories.COMMAND
+local CAT_EXP_LAND_MOBILE = categories.EXPERIMENTAL * categories.LAND * categories.MOBILE
+local CAT_UEF = categories.UEF
+local CAT_EXPERIMENTAL = categories.EXPERIMENTAL
+
+local function ReleaseOCProjectile(self)
+    if self._qceOCTracked then
+        self._qceOCTracked = false
+        local army = self.Army
+        if army and OCProjectiles[army] then
+            local count = OCProjectiles[army] - 1
+            OCProjectiles[army] = count > 0 and count or 0
+        end
+    end
+end
+
+local function ReleaseOCProjectileOnDestroy(self)
+    -- Release counter if projectile timed out, was intercepted, or missed without draining.
+    if not self._qceOCDrainPending then
+        ReleaseOCProjectile(self)
+    end
+end
+
 ---@class OverchargeProjectile
 OverchargeProjectile = ClassSimple {
 
@@ -41,6 +64,8 @@ OverchargeProjectile = ClassSimple {
         end
 
         OCProjectiles[self.Army] = OCProjectiles[self.Army] + 1
+        self._qceOCTracked = true
+        self._qceOnDestroy = ReleaseOCProjectileOnDestroy
     end,
 
     ---@param self OverchargeProjectile | moho.projectile_methods
@@ -52,15 +77,13 @@ OverchargeProjectile = ClassSimple {
 
         local launcher = self:GetLauncher()
         if not launcher then
+            ReleaseOCProjectile(self)
             return
         end
 
         local wep = launcher:GetWeaponByLabel('OverCharge')
-        if not wep then
-            return
-        end
-
-        if IsDestroyed(wep) then
+        if not wep or IsDestroyed(wep) then
+            ReleaseOCProjectile(self)
             return
         end
 
@@ -74,7 +97,10 @@ OverchargeProjectile = ClassSimple {
         --  },
 
         local data = wep:GetBlueprint().Overcharge
-        if not data then return end
+        if not data then
+            ReleaseOCProjectile(self)
+            return
+        end
 
         -- Set the damage dealt by the projectile for hitting the floor or an ACUUnit
         -- Energy drained is calculated by the relationship equations
@@ -87,6 +113,7 @@ OverchargeProjectile = ClassSimple {
                 if not targetEntity.Owner then -- We hit something odd, not a shield
                     WARN('Overcharge hit something that was not the ground, a shield, or a unit')
                     LOG(targetType)
+                    ReleaseOCProjectile(self)
                     return
                 end
 
@@ -96,35 +123,36 @@ OverchargeProjectile = ClassSimple {
             -- Get max energy available to drain according to how much we have
             local energyAvailable = launcher:GetAIBrain():GetEconomyStored('ENERGY')
             local energyLimit = energyAvailable * data.energyMult
-            if OCProjectiles[self.Army] > 1 then
-                energyLimit = energyLimit / OCProjectiles[self.Army]
+            local activeOC = OCProjectiles[self.Army] or 1
+            if activeOC > 1 then
+                energyLimit = energyLimit / activeOC
             end
             local energyLimitDamage = self:EnergyAsDamage(energyLimit)
             -- Find max available damage
             damage = math.min(data.maxDamage, energyLimitDamage)
             -- How much damage do we actually need to kill the unit?
-            local idealDamage = targetEntity:GetHealth()
             local maxHP = self:UnitsDetection(targetType, targetEntity)
-            idealDamage = maxHP or data.minDamage
+            local idealDamage = maxHP or data.minDamage
 
             local targetCats = targetEntity:GetBlueprint().CategoriesHash
 
             -----SHIELDS------
-            if targetEntity.MyShield and targetEntity.MyShield.ShieldType == 'Bubble' then
-                if targetCats.DIESTOOCDEPLETINGSHIELD then
+            local targetShield = targetEntity.MyShield
+            if targetShield and (targetShield.MyShieldType == 'Shield' or targetShield.ShieldType == 'Bubble') then
+                if targetCats and targetCats.DIESTOOCDEPLETINGSHIELD then
                     killShieldUnit = true
                 end
 
-                if targetCats.STRUCTURE then
+                if targetCats and targetCats.STRUCTURE then
                     idealDamage = data.minDamage
                 else
-                    idealDamage = targetEntity.MyShield:GetMaxHealth()
+                    idealDamage = targetShield:GetMaxHealth()
                 end
                 --MaxHealth instead of GetHealth because with getHealth OC won't kill bubble shield which is in AoE range but has more hp than targetEntity.MyShield.
                 --good against group of mobile shields
             end
             ------ ACU -------
-            if targetCats.COMMAND and not maxHP then -- no units around ACU - min.damage
+            if targetCats and targetCats.COMMAND and not maxHP then -- no units around ACU - min.damage
                 idealDamage = data.minDamage
             end
             damage = math.min(damage, idealDamage)
@@ -137,23 +165,29 @@ OverchargeProjectile = ClassSimple {
         -- Turn the final damage into energy
         local drain = self:DamageAsEnergy(damage)
 
-
         self.DamageData.DamageAmount = damage
 
         if drain > 0 then
-            launcher.EconDrain = CreateEconomyEvent(launcher, drain, 0, 0)
-            launcher:ForkThread(function()
-                WaitFor(launcher.EconDrain)
-                RemoveEconomyEvent(launcher, launcher.EconDrain)
-                OCProjectiles[self.Army] = OCProjectiles[self.Army] - 1
-                launcher.EconDrain = nil
+            self._qceOCDrainPending = true
+            local econDrain = CreateEconomyEvent(launcher, drain, 0, 0)
+            ForkThread(function()
+                WaitFor(econDrain)
+                if not launcher.Dead and not IsDestroyed(launcher) then
+                    RemoveEconomyEvent(launcher, econDrain)
+                end
+                self._qceOCDrainPending = false
+                ReleaseOCProjectile(self)
                 -- if oc depletes a mobile shield it kills the generator, vet counted, no wreck left
                 if killShieldUnit and targetEntity and not IsDestroyed(targetEntity) and
                     (IsDestroyed(targetEntity.MyShield) or (not targetEntity.MyShield:IsUp())) then
                     targetEntity:Kill(launcher, 'Overcharge', 2)
-                    launcher:OnKilledUnit(targetEntity, targetEntity:GetVeterancyValue())
+                    if not launcher.Dead and not IsDestroyed(launcher) then
+                        launcher:OnKilledUnit(targetEntity, targetEntity:GetVeterancyValue())
+                    end
                 end
             end)
+        else
+            ReleaseOCProjectile(self)
         end
     end,
 
@@ -179,30 +213,44 @@ OverchargeProjectile = ClassSimple {
         -- looking for units around target which are in splash range
         local launcher = self.Launcher
         local maxHP = 0
+        local selfPos = self:GetPosition()
 
-        for _, unit in UnitsInSphere(launcher, self:GetPosition(), 2.7, categories.MOBILE - categories.COMMAND) or {} do
-            if unit.MyShield and unit:GetHealth() + unit.MyShield:GetHealth() > maxHP then
-                maxHP = unit:GetHealth() + unit.MyShield:GetHealth()
-            elseif unit:GetHealth() > maxHP then
-                maxHP = unit:GetHealth()
-            end
-        end
-
-        for _, unit in UnitsInSphere(launcher, self:GetPosition(), 13.2,
-            categories.EXPERIMENTAL * categories.LAND * categories.MOBILE) or {} do
-            -- Special for fatty's shield
-            if EntityCategoryContains(categories.UEF, unit) and unit.MyShield._IsUp and
-                unit.MyShield:GetMaxHealth() > maxHP then
-                maxHP = unit.MyShield:GetMaxHealth()
-            elseif unit:GetHealth() > maxHP then
-                local distance = math.min(unit:GetBlueprint().SizeX, unit:GetBlueprint().SizeZ)
-                if GetDistanceBetweenTwoEntities(unit, self) < distance + self.DamageData.DamageRadius then
-                    maxHP = unit:GetHealth()
+        local nearbyMobile = UnitsInSphere(launcher, selfPos, 2.7, CAT_MOBILE_NO_CMD)
+        if nearbyMobile then
+            for _, unit in nearbyMobile do
+                local hp = unit:GetHealth()
+                if unit.MyShield then
+                    local totalHp = hp + unit.MyShield:GetHealth()
+                    if totalHp > maxHP then
+                        maxHP = totalHp
+                    end
+                elseif hp > maxHP then
+                    maxHP = hp
                 end
             end
         end
 
-        if EntityCategoryContains(categories.EXPERIMENTAL, targetEntity) and targetEntity:GetHealth() > maxHP then
+        local nearbyExp = UnitsInSphere(launcher, selfPos, 13.2, CAT_EXP_LAND_MOBILE)
+        if nearbyExp then
+            for _, unit in nearbyExp do
+                -- Special for fatty's shield
+                if EntityCategoryContains(CAT_UEF, unit) and unit.MyShield and unit.MyShield._IsUp and
+                    unit.MyShield:GetMaxHealth() > maxHP then
+                    maxHP = unit.MyShield:GetMaxHealth()
+                else
+                    local hp = unit:GetHealth()
+                    if hp > maxHP then
+                        local bp = unit:GetBlueprint()
+                        local distance = math.min(bp.SizeX, bp.SizeZ)
+                        if GetDistanceBetweenTwoEntities(unit, self) < distance + self.DamageData.DamageRadius then
+                            maxHP = hp
+                        end
+                    end
+                end
+            end
+        end
+
+        if EntityCategoryContains(CAT_EXPERIMENTAL, targetEntity) and targetEntity:GetHealth() > maxHP then
             maxHP = targetEntity:GetHealth()
             --[[ we need this because if OC shell hitted top part of GC model its health won't be in our table
             Bug appeared since we use shell.pos in getUnitsInSphere instead of target.pos.
