@@ -7,6 +7,25 @@
 -- 4. Fixes `WatchPowerThread` indexing nil `__blueprints[self.BlueprintID]` and adds Owner.Dead exit guard.
 do
     local QCE_WaitTicks = coroutine.yield
+    local QCE_TableSort = table.sort
+
+    local function CompareUnitsByEntityId(a, b)
+        local aid = a.EntityID or (a.GetEntityId and a:GetEntityId()) or ''
+        local bid = b.EntityID or (b.GetEntityId and b:GetEntityId()) or ''
+        return aid < bid
+    end
+
+    local function RemoveUnitFromField(Field, unit, cbData, fieldBuffs)
+        if unit and not unit.Dead and fieldBuffs then
+            local preData = type(cbData) == 'table' and cbData[1] or nil
+            local enterData = type(cbData) == 'table' and cbData[2] or nil
+            local preLeaveData = Field:OnPreUnitLeavesField(unit, preData, enterData)
+            for _, buffName in fieldBuffs do
+                RemoveBuff(unit, buffName)
+            end
+            Field:OnUnitLeavesField(unit, preData, enterData, preLeaveData)
+        end
+    end
 
     local function ClearAffectedUnits(Field, bp)
         local affected = Field.AffectedUnits
@@ -14,16 +33,39 @@ do
             return
         end
         local fieldBuffs = bp and bp.Buffs
-        for unit, cbData in affected do
-            affected[unit] = nil
-            if unit and not unit.Dead and fieldBuffs then
-                local preData = type(cbData) == 'table' and cbData[1] or nil
-                local enterData = type(cbData) == 'table' and cbData[2] or nil
-                local preLeaveData = Field:OnPreUnitLeavesField(unit, preData, enterData)
-                for _, buffName in fieldBuffs do
-                    RemoveBuff(unit, buffName)
+        local order = Field.AffectedOrder
+        local count = Field.AffectedCount or 0
+        if order and count > 0 then
+            for i = 1, count do
+                local unit = order[i]
+                order[i] = nil
+                if unit then
+                    local cbData = affected[unit]
+                    affected[unit] = nil
+                    if cbData ~= nil then
+                        RemoveUnitFromField(Field, unit, cbData, fieldBuffs)
+                    end
                 end
-                Field:OnUnitLeavesField(unit, preData, enterData, preLeaveData)
+            end
+            Field.AffectedCount = 0
+        end
+        -- Fallback for any entries inserted directly into AffectedUnits outside FieldThread:
+        -- sort by EntityID so RemoveBuff / MarkDirty order stays 100% deterministic across peers.
+        if next(affected) ~= nil then
+            local extra = {}
+            local extraCount = 0
+            for unit, _ in affected do
+                extraCount = extraCount + 1
+                extra[extraCount] = unit
+            end
+            if extraCount > 1 then
+                QCE_TableSort(extra, CompareUnitsByEntityId)
+            end
+            for i = 1, extraCount do
+                local unit = extra[i]
+                local cbData = affected[unit]
+                affected[unit] = nil
+                RemoveUnitFromField(Field, unit, cbData, fieldBuffs)
             end
         end
     end
@@ -86,10 +128,17 @@ do
                 affected = {}
                 Field.AffectedUnits = affected
             end
+            local affectedOrder = Field.AffectedOrder
+            if not affectedOrder then
+                affectedOrder = {}
+                Field.AffectedOrder = affectedOrder
+                Field.AffectedCount = 0
+            end
             local inRange = {}
             local pos = { 0, 0, 0 }
 
             while Field.Enabled and not Owner.Dead do
+                local affectedCount = Field.AffectedCount or 0
                 local ownerPos = GetPosition(Owner)
                 local units = nil
                 if ownerPos then
@@ -128,6 +177,8 @@ do
                                 else
                                     affected[unit] = true
                                 end
+                                affectedCount = affectedCount + 1
+                                affectedOrder[affectedCount] = unit
                             else
                                 for _, buffName in fieldBuffs do
                                     local bdef = Buffs[buffName]
@@ -142,24 +193,24 @@ do
                     end
                 end
 
-                for unit, cbData in affected do
-                    if not inRange[unit] or unit.Dead then
+                local write = 0
+                for i = 1, affectedCount do
+                    local unit = affectedOrder[i]
+                    affectedOrder[i] = nil
+                    local kept = inRange[unit]
+                    inRange[unit] = nil
+                    if kept and not unit.Dead then
+                        write = write + 1
+                        affectedOrder[write] = unit
+                    else
+                        local cbData = affected[unit]
                         affected[unit] = nil
-                        if not unit.Dead and fieldBuffs then
-                            local preData = type(cbData) == 'table' and cbData[1] or nil
-                            local enterData = type(cbData) == 'table' and cbData[2] or nil
-                            local preLeaveData = Field:OnPreUnitLeavesField(unit, preData, enterData)
-                            for _, buffName in fieldBuffs do
-                                RemoveBuff(unit, buffName)
-                            end
-                            Field:OnUnitLeavesField(unit, preData, enterData, preLeaveData)
+                        if cbData ~= nil then
+                            RemoveUnitFromField(Field, unit, cbData, fieldBuffs)
                         end
                     end
                 end
-
-                for unit in inRange do
-                    inRange[unit] = nil
-                end
+                Field.AffectedCount = write
 
                 Field:OnNewUnitsInFieldCheck()
                 QCE_WaitTicks(38)

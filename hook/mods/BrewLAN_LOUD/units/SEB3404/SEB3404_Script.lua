@@ -17,21 +17,61 @@ do
         - categories.MEDIUMWALL
         - categories.MINE
 
+    local function CompareUnitsByEntityId(a, b)
+        local aid = a.EntityID or (a.GetEntityId and a:GetEntityId()) or ''
+        local bid = b.EntityID or (b.GetEntityId and b:GetEntityId()) or ''
+        return aid < bid
+    end
+
     local function ClearTrackedViz(self)
         local tracked = self.QCETrackedViz
         if not tracked then
             return
         end
-        for unit, viz in tracked do
-            tracked[unit] = nil
-            if viz and not QCE_BeenDestroyed(viz) then
-                viz:Destroy()
+        local order = self.QCETrackedOrder
+        local count = self.QCETrackedCount or 0
+        if order and count > 0 then
+            for i = 1, count do
+                local unit = order[i]
+                order[i] = nil
+                if unit then
+                    local viz = tracked[unit]
+                    tracked[unit] = nil
+                    if viz and not QCE_BeenDestroyed(viz) then
+                        viz:Destroy()
+                    end
+                end
+            end
+            self.QCETrackedCount = 0
+        end
+        if next(tracked) ~= nil then
+            local extra = {}
+            local extraCount = 0
+            for unit, _ in tracked do
+                extraCount = extraCount + 1
+                extra[extraCount] = unit
+            end
+            if extraCount > 1 then
+                QCE_TableSort(extra, CompareUnitsByEntityId)
+            end
+            for i = 1, extraCount do
+                local unit = extra[i]
+                local viz = tracked[unit]
+                tracked[unit] = nil
+                if viz and not QCE_BeenDestroyed(viz) then
+                    viz:Destroy()
+                end
             end
         end
     end
 
     local function SortByDistAsc(a, b)
-        return a.distSq < b.distSq
+        if a.distSq ~= b.distSq then
+            return a.distSq < b.distSq
+        end
+        local aid = a.unit.EntityID or (a.unit.GetEntityId and a.unit:GetEntityId()) or ''
+        local bid = b.unit.EntityID or (b.unit.GetEntityId and b.unit:GetEntityId()) or ''
+        return aid < bid
     end
 
     local QCESEB3404 = SEB3404
@@ -46,6 +86,13 @@ do
                 tracked = {}
                 self.QCETrackedViz = tracked
             end
+            local trackedOrder = self.QCETrackedOrder
+            if not trackedOrder then
+                trackedOrder = {}
+                self.QCETrackedOrder = trackedOrder
+                self.QCETrackedCount = 0
+            end
+            local trackedCount = self.QCETrackedCount or 0
 
             local candidates = {}
             local candCount = 0
@@ -115,24 +162,34 @@ do
                     NewUpkeep = NewUpkeep + cost
                     keep[v] = true
                     local existing = tracked[v]
-                    if not existing or QCE_BeenDestroyed(existing) then
+                    if not existing then
+                        tracked[v] = self:AttachVisEntityToTargetUnit(v, SpyBlipRadius, army)
+                        trackedCount = trackedCount + 1
+                        trackedOrder[trackedCount] = v
+                    elseif QCE_BeenDestroyed(existing) then
                         tracked[v] = self:AttachVisEntityToTargetUnit(v, SpyBlipRadius, army)
                     end
                 end
             end
 
-            for unit, viz in tracked do
-                if not keep[unit] or unit.Dead then
+            local write = 0
+            for i = 1, trackedCount do
+                local unit = trackedOrder[i]
+                trackedOrder[i] = nil
+                local kept = keep[unit]
+                keep[unit] = nil
+                if kept and not unit.Dead then
+                    write = write + 1
+                    trackedOrder[write] = unit
+                else
+                    local viz = tracked[unit]
                     tracked[unit] = nil
                     if viz and not QCE_BeenDestroyed(viz) then
                         viz:Destroy()
                     end
                 end
             end
-
-            for unit in keep do
-                keep[unit] = nil
-            end
+            self.QCETrackedCount = write
 
             self.PanopticonUpkeep = NewUpkeep
             self:SetEnergyMaintenanceConsumptionOverride(self.PanopticonUpkeep)
