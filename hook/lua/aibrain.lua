@@ -260,7 +260,7 @@ do
             for index = 1, braincount do
                 local brain = Brains[index]
                 local score = ArmyScore[index]
-                if brain and brain.Nickname ~= 'civilian' and score then
+                if score and (not brain or brain.Nickname ~= 'civilian') then
                     local snap = lastValid[index]
                     if score.resources.massin.total > 0 then
                         CopyScoreInPlace(snap, score)
